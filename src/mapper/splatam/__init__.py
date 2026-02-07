@@ -22,7 +22,7 @@ from mapper.splatam.utils.slam_external import build_rotation, prune_gaussians, 
 from mapper.splatam.utils.recon_helpers import setup_camera
 from mapper.splatam.utils.keyframe_selection import keyframe_selection_overlap
 from mapper.splatam.utils.eval_helpers import report_progress
-from mapper.splatam.splatam import get_loss, initialize_optimizer, initialize_params, get_pointcloud, add_new_gaussians, render, get_rendervars
+from mapper.splatam.splatam import get_loss, initialize_optimizer, initialize_params, get_pointcloud, add_new_gaussians, render, get_rendervars, compute_lidar_depth_error_per_gaussian
 
 from dataloader import RGBDSensor, compute_intrinsics
 from utils.logging_utils import Log
@@ -92,6 +92,17 @@ class SplaTAM:
         self.__mapping_window_size = config['mapper']['mapping_window_size']
         self.__mapping_iters = config['mapper']['mapping_iters']
         self.__cluster_invisibility_threshold = config['mapper']['cluster_invisibility_threshold']
+        
+        # ====== LIDAR CONFIG ======
+        self.__lidar_config = config.get('lidar', {})
+        self.__lidar_enabled = self.__lidar_config.get('enable', False)
+        self.__lidar_loss_weight = self.__lidar_config.get('loss_weight', 0.5)
+        self.__lidar_depth_error_thresh = self.__lidar_config.get('depth_error_thresh', 0.1)
+        self.__noise_config = self.__lidar_config.get('noise_injection', {})
+        self.__noise_enabled = self.__noise_config.get('enable', False)
+        if self.__lidar_enabled:
+            Log("LiDAR Enhancement ENABLED", tag='LiDAR')
+        # ====== END LIDAR CONFIG ======
         
         self.__mapping_idx = None
         self.__tracking_idx = 0
@@ -312,6 +323,30 @@ class SplaTAM:
             print("No Depth Image Received. Skipping Frame...")
             return
         
+        # ====== LIDAR: Save clean depth as pseudo-LiDAR, inject noise ======
+        lidar_depth_np = None
+        texture_weight_np = None
+        if self.__lidar_enabled:
+            lidar_depth_np = curr_depth.copy()
+            if self.__noise_enabled:
+                gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY)
+                grad_x = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+                grad_y = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+                texture_mag = np.sqrt(grad_x**2 + grad_y**2).astype(np.float32)
+                texture_mag = texture_mag / (texture_mag.max() + 1e-8)
+                max_std = self.__noise_config.get('max_noise_std', 0.15)
+                min_std = self.__noise_config.get('min_noise_std', 0.005)
+                tex_thresh = self.__noise_config.get('texture_threshold', 0.02)
+                noise_std = max_std * (1.0 - texture_mag) + min_std
+                noise_std[texture_mag > tex_thresh * 10] = min_std
+                noise = np.random.randn(*curr_depth.shape).astype(np.float32) * noise_std
+                curr_depth = curr_depth + noise * curr_depth
+                curr_depth = np.maximum(curr_depth, 0.01)
+                texture_weight_np = 1.0 - texture_mag
+                texture_weight_np[texture_weight_np < 0.5] = 0.0
+                Log(f"Frame {cur_frame_id}: Noise injected", tag='LiDAR')
+        # ====== END LIDAR NOISE ======
+        
         # Poses for saving dataset, as referenced in SplaTAM
         X_WV = np.asarray(w2c,
                             dtype=np.float32).reshape((4, 4)).T
@@ -347,6 +382,21 @@ class SplaTAM:
         color = color.permute(2, 0, 1) / 255
         depth = torch.from_numpy(depth).cuda().float()
         depth = depth.permute(2, 0, 1)
+        # ====== LIDAR: Create lidar tensors ======
+        lidar_depth_tensor = None
+        texture_weight_tensor = None
+        if self.__lidar_enabled and lidar_depth_np is not None:
+            ld = cv2.resize(lidar_depth_np, dsize=(
+                self.config['data']['desired_image_width'], self.config['data']['desired_image_height']),
+                interpolation=cv2.INTER_NEAREST)
+            ld = np.expand_dims(ld, -1)
+            lidar_depth_tensor = torch.from_numpy(ld).cuda().float().permute(2, 0, 1)
+            if texture_weight_np is not None:
+                tw = cv2.resize(texture_weight_np, dsize=(
+                    self.config['data']['desired_image_width'], self.config['data']['desired_image_height']),
+                    interpolation=cv2.INTER_LINEAR)
+                texture_weight_tensor = torch.from_numpy(tw).cuda().float().unsqueeze(0)
+        # ====== END LIDAR TENSORS ======
         if cur_frame_id == 0:
             self.intrinsics = torch.tensor([[self.sample.fl_x, 0, self.sample.cx], [0, self.sample.fl_y, self.sample.cy], [0, 0, 1]]).cuda().float()
             self.intrinsics[2, 2] = 1.0
@@ -389,7 +439,8 @@ class SplaTAM:
         iter_time_idx = cur_frame_id
         curr_gt_w2c = self.gt_w2c_all_frames
         curr_data = {'cam': self.cam, 'im': color, 'depth':depth, 'id': iter_time_idx, 
-                        'intrinsics': self.intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c}
+                        'intrinsics': self.intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c,
+                        'lidar_depth': lidar_depth_tensor, 'texture_weight': texture_weight_tensor}
         
         # Optimization Iterations
         iter_per_frame = int(self.__mapping_iters // self.__map_every)
@@ -408,8 +459,18 @@ class SplaTAM:
         if cur_frame_id == 0 or (cur_frame_id+1) % self.__map_every == 0:
             # Densification
             if self.config['mapping']['add_new_gaussians'] and cur_frame_id > 0:
+                # ====== LIDAR: Add lidar_depth to densify data ======
+                densify_lidar_depth = None
+                if self.__lidar_enabled and lidar_depth_np is not None:
+                    dl = cv2.resize(lidar_depth_np, dsize=(
+                        self.config['data']['densification_image_width'], self.config['data']['densification_image_height']),
+                        interpolation=cv2.INTER_NEAREST)
+                    dl = np.expand_dims(dl, -1)
+                    densify_lidar_depth = torch.from_numpy(dl).cuda().float().permute(2, 0, 1)
                 densify_curr_data = {'cam': self.densify_cam, 'im': densify_color, 'depth': densify_depth, 'id': cur_frame_id, 
-                            'intrinsics': self.densify_intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c}
+                            'intrinsics': self.densify_intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c,
+                            'lidar_depth': densify_lidar_depth}
+                # ====== END LIDAR ======
 
                 # Add new Gaussians to the scene based on the Silhouette
                 self.params, self.variables = add_new_gaussians(self.params, self.variables, densify_curr_data, 
@@ -460,10 +521,28 @@ class SplaTAM:
                 iter_color = self.keyframe_list[selected_rand_keyframe_idx]['color']
                 iter_depth = self.keyframe_list[selected_rand_keyframe_idx]['depth']
             iter_gt_w2c = self.gt_w2c_all_frames[:iter_time_idx + 1]
+            # ====== LIDAR: Include lidar_depth in iter_data ======
+            iter_lidar_depth = None
+            iter_texture_weight = None
+            if self.__lidar_enabled:
+                if selected_rand_keyframe_idx == -1:
+                    iter_lidar_depth = lidar_depth_tensor
+                    iter_texture_weight = texture_weight_tensor
+                else:
+                    kf = self.keyframe_list[selected_rand_keyframe_idx]
+                    iter_lidar_depth = kf.get('lidar_depth', None)
+                    iter_texture_weight = kf.get('texture_weight', None)
             iter_data = {'cam': self.cam, 'im': iter_color, 'depth': iter_depth, 'id': iter_time_idx, 
-                        'intrinsics': self.intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': iter_gt_w2c}
+                        'intrinsics': self.intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': iter_gt_w2c,
+                        'lidar_depth': iter_lidar_depth, 'texture_weight': iter_texture_weight}
+            # ====== END LIDAR ======
+            # ====== LIDAR: Inject lidar loss weight ======
+            mapping_loss_weights = self.config['mapping']['loss_weights'].copy()
+            if self.__lidar_enabled:
+                mapping_loss_weights['lidar_depth'] = self.__lidar_loss_weight
+            # ====== END LIDAR ======
             # Loss for current frame
-            loss, self.variables, losses = get_loss(self.params, iter_data, self.variables, iter_time_idx, self.config['mapping']['loss_weights'],
+            loss, self.variables, losses = get_loss(self.params, iter_data, self.variables, iter_time_idx, mapping_loss_weights,
                                                     self.config['mapping']['use_sil_for_loss'], self.config['mapping']['sil_thres'],
                                                     self.config['mapping']['use_l1'], self.config['mapping']['ignore_outlier_depth_loss'], mapping=True)
             # Backprop
@@ -474,7 +553,26 @@ class SplaTAM:
                     self.params, self.variables = prune_gaussians(self.params, self.variables, self.optimizer, iter, self.config['mapping']['pruning_dict'])
                 # Gaussian-Splatting's Gradient-based Densification
                 if self.config['mapping']['use_gaussian_splatting_densification']:
-                    self.params, self.variables = densify(self.params, self.variables, self.optimizer, iter, self.config['mapping']['densify_dict'])
+                    # ====== LIDAR: Compute per-Gaussian depth error ======
+                    lidar_densify_data = None
+                    if self.__lidar_enabled and iter_lidar_depth is not None:
+                        from mapper.splatam.utils.slam_helpers import transform_to_frame as _ttf, transformed_params2depthplussilhouette as _tp2ds
+                        from diff_gaussian_rasterization import GaussianRasterizer as _Rend
+                        with torch.no_grad():
+                            _tg = _ttf(self.params, iter_time_idx, gaussians_grad=False, camera_grad=False)
+                            _dsrv = _tp2ds(self.params, self.first_frame_w2c, _tg)
+                            _ds, _, _, _ = _Rend(raster_settings=self.cam)(**_dsrv)
+                            _rd = _ds[0, :, :].unsqueeze(0)
+                        depth_err = compute_lidar_depth_error_per_gaussian(
+                            self.params, iter_lidar_depth, _rd,
+                            self.first_frame_w2c, self.intrinsics,
+                            iter_lidar_depth.shape[1], iter_lidar_depth.shape[2], iter_time_idx)
+                        lidar_densify_data = {
+                            'depth_error_per_gaussian': depth_err,
+                            'depth_error_thresh': self.__lidar_depth_error_thresh
+                        }
+                    # ====== END LIDAR ======
+                    self.params, self.variables = densify(self.params, self.variables, self.optimizer, iter, self.config['mapping']['densify_dict'], lidar_data=lidar_densify_data)
                 # Optimizer Update
                 self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
@@ -519,7 +617,8 @@ class SplaTAM:
                 curr_w2c = torch.eye(4).cuda().float()
                 curr_w2c[:3, :3] = build_rotation(curr_cam_rot)
                 curr_w2c[:3, 3] = curr_cam_tran
-                curr_keyframe = {'id': cur_frame_id, 'est_w2c': curr_w2c, 'color': color, 'depth': depth}
+                curr_keyframe = {'id': cur_frame_id, 'est_w2c': curr_w2c, 'color': color, 'depth': depth,
+                                 'lidar_depth': lidar_depth_tensor, 'texture_weight': texture_weight_tensor}
                 self.keyframe_list.append(curr_keyframe)
                 self.keyframe_time_indices.append(cur_frame_id)
         

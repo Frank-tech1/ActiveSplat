@@ -10,10 +10,22 @@
         "sc_factor": 1,
         "depth_scale": 1,
         "downsample": 1,
-        "translation": [0, 0, 0],
+        "translation": [
+            0,
+            0,
+            0
+        ],
         "bbox": [
-            [null, null, null],
-            [null, null, null]
+            [
+                null,
+                null,
+                null
+            ],
+            [
+                null,
+                null,
+                null
+            ]
         ],
         "near": 0,
         "far": 4
@@ -58,5 +70,16 @@
             }
         },
         "cluster_invisibility_threshold": 25
+    },
+    "lidar": {
+        "enable": false,
+        "loss_weight": 0.5,
+        "depth_error_thresh": 0.1,
+        "noise_injection": {
+            "enable": false,
+            "texture_threshold": 0.02,
+            "max_noise_std": 0.15,
+            "min_noise_std": 0.005
+        }
     }
 }

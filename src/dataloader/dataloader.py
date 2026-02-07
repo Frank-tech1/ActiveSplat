@@ -139,7 +139,7 @@ class HabitatDataset(Dataset):
         dataset_config = {
             'agent_forward_step_size': config.habitat.simulator.forward_step_size,
             'agent_turn_angle':        config.habitat.simulator.turn_angle,
-            'agent_tilt_angle':        config.habitat.simulator.tilt_angle,
+            'agent_tilt_angle':        getattr(config.habitat.simulator, 'tilt_angle', 15),
             'agent_height':            config.habitat.simulator.agents.main_agent.height,
             'agent_radius':            config.habitat.simulator.agents.main_agent.radius,
             'rgbd_height':             self._rgbd_sensor.height,
@@ -174,8 +174,8 @@ class HabitatDataset(Dataset):
         color_data_torch:torch.Tensor = rgbd_data['rgb']
         depth_data_torch:torch.Tensor = rgbd_data['depth']
         
-        color_data_numpy:np.ndarray = color_data_torch.detach().cpu().numpy()
-        depth_data_numpy:np.ndarray = depth_data_torch.detach().cpu().numpy()
+        color_data_numpy:np.ndarray = color_data_torch.detach().cpu().numpy() if hasattr(color_data_torch, "detach") else color_data_torch
+        depth_data_numpy:np.ndarray = depth_data_torch.detach().cpu().numpy() if hasattr(depth_data_torch, "detach") else depth_data_torch
         
         color_data_numpy = color_data_numpy.astype(np.float32) / 255.0
         depth_data_numpy = np.squeeze(depth_data_numpy)

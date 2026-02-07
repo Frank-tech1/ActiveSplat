@@ -17,7 +17,7 @@ def get_repo_status() -> Tuple[str, bool]:
 
 if __name__ == '__main__':
     commit_id, repo_dirty_flag = get_repo_status()
-    assert not repo_dirty_flag, f'Please commit your changes before running this script. (commit_id: {commit_id})'
+##    assert not repo_dirty_flag, f'Please commit your changes before running this script. (commit_id: {commit_id})'
     
     datasets_config = [
         ('gibson.json', 'gibson_small.txt', 1000),

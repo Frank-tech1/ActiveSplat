@@ -192,13 +192,30 @@ def prune_gaussians(params, variables, optimizer, iter, prune_dict):
     return params, variables
 
 
-def densify(params, variables, optimizer, iter, densify_dict):
+def densify(params, variables, optimizer, iter, densify_dict, lidar_data=None):
     if iter <= densify_dict['stop_after']:
         variables = accumulate_mean2d_gradient(variables)
         grad_thresh = densify_dict['grad_thresh']
         if (iter >= densify_dict['start_after']) and (iter % densify_dict['densify_every'] == 0):
             grads = variables['means2D_gradient_accum'] / variables['denom']
             grads[grads.isnan()] = 0.0
+            
+            # ====== LIDAR: Boost gradients for low-texture high-depth-error Gaussians ======
+            if lidar_data is not None and 'depth_error_per_gaussian' in lidar_data:
+                lidar_depth_error = lidar_data['depth_error_per_gaussian']
+                depth_error_thresh = lidar_data.get('depth_error_thresh', 0.1)
+                if lidar_depth_error.shape[0] == grads.shape[0]:
+                    low_grad_mask = grads < grad_thresh
+                    high_depth_error = lidar_depth_error > depth_error_thresh
+                    lidar_boost_mask = low_grad_mask & high_depth_error
+                    if lidar_boost_mask.sum() > 0:
+                        boosted_grads = grads.clone()
+                        err = lidar_depth_error[lidar_boost_mask]
+                        err_normalized = err / (err.max() + 1e-8)
+                        boosted_grads[lidar_boost_mask] = grad_thresh * (0.3 + 0.3 * err_normalized)
+                        grads = boosted_grads
+            # ====== END LIDAR ======
+            
             to_clone = torch.logical_and(grads >= grad_thresh, (
                         torch.max(torch.exp(params['log_scales']), dim=1).values <= 0.01 * variables['scene_radius']))
             new_params = {k: v[to_clone] for k, v in params.items() if k not in ['cam_unnorm_rots', 'cam_trans']}

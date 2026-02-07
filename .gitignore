@@ -12,3 +12,8 @@ build/
 dist/
 *.egg-info/
 .DS_Store
+
+# Large files
+*.zip
+*.deb
+backup_*/

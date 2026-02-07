@@ -238,6 +238,20 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
         else:
             losses['depth'] = torch.abs(curr_data['depth'] - depth)[mask].mean()
     
+    # ====== LIDAR: LiDAR Geometric Constraint Loss ======
+    if 'lidar_depth' in curr_data and curr_data['lidar_depth'] is not None and mapping:
+        lidar_depth_gt = curr_data['lidar_depth']
+        lidar_valid_mask = (lidar_depth_gt > 0) & nan_mask
+        if lidar_valid_mask.sum() > 100:
+            lidar_loss = torch.abs(lidar_depth_gt - depth)[lidar_valid_mask].mean()
+            if 'texture_weight' in curr_data and curr_data['texture_weight'] is not None:
+                tw = curr_data['texture_weight']
+                weighted_lidar_loss = (torch.abs(lidar_depth_gt - depth) * tw)[lidar_valid_mask]
+                if weighted_lidar_loss.numel() > 0:
+                    lidar_loss = weighted_lidar_loss.mean()
+            losses['lidar_depth'] = lidar_loss
+    # ====== END LIDAR ======
+    
     # RGB Loss
     if tracking and (use_sil_for_loss or ignore_outlier_depth_loss):
         color_mask = torch.tile(mask, (3, 1, 1))
@@ -363,7 +377,13 @@ def add_new_gaussians(params, variables, curr_data, sil_thres,
         curr_w2c[:3, 3] = curr_cam_tran
         valid_depth_mask = (curr_data['depth'][0, :, :] > 0)
         non_presence_mask = non_presence_mask & valid_depth_mask.reshape(-1)
-        new_pt_cld, mean3_sq_dist = get_pointcloud(curr_data['im'], curr_data['depth'], curr_data['intrinsics'], 
+        # ====== LIDAR: Use clean LiDAR depth for Gaussian initialization ======
+        if 'lidar_depth' in curr_data and curr_data['lidar_depth'] is not None:
+            init_depth = curr_data['lidar_depth']
+        else:
+            init_depth = curr_data['depth']
+        # ====== END LIDAR ======
+        new_pt_cld, mean3_sq_dist = get_pointcloud(curr_data['im'], init_depth, curr_data['intrinsics'], 
                                     curr_w2c, mask=non_presence_mask, compute_mean_sq_dist=True,
                                     mean_sq_dist_method=mean_sq_dist_method)
         new_params = initialize_new_params(new_pt_cld, mean3_sq_dist, gaussian_distribution)
@@ -377,6 +397,37 @@ def add_new_gaussians(params, variables, curr_data, sil_thres,
         variables['timestep'] = torch.cat((variables['timestep'],new_timestep),dim=0)
 
     return params, variables
+
+
+# ====== LIDAR: Helper for per-Gaussian depth error computation ======
+def compute_lidar_depth_error_per_gaussian(params, lidar_depth, rendered_depth, 
+                                            w2c, intrinsics, img_h, img_w, time_idx):
+    with torch.no_grad():
+        cam_rot = F.normalize(params['cam_unnorm_rots'][..., time_idx].detach())
+        cam_tran = params['cam_trans'][..., time_idx].detach()
+        rel_w2c = torch.eye(4).cuda().float()
+        rel_w2c[:3, :3] = build_rotation(cam_rot)
+        rel_w2c[:3, 3] = cam_tran
+        pts = params['means3D'].detach()
+        pts_ones = torch.ones(pts.shape[0], 1).cuda().float()
+        pts4 = torch.cat((pts, pts_ones), dim=1)
+        pts_cam = (rel_w2c @ pts4.T).T[:, :3]
+        z = pts_cam[:, 2].clamp(min=0.01)
+        fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+        cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+        u = (pts_cam[:, 0] * fx / z + cx).long()
+        v = (pts_cam[:, 1] * fy / z + cy).long()
+        valid = (u >= 0) & (u < img_w) & (v >= 0) & (v < img_h) & (z > 0)
+        depth_error = torch.zeros(pts.shape[0], device="cuda")
+        if valid.sum() > 0:
+            lidar_d = lidar_depth[0, v[valid], u[valid]]
+            render_d = rendered_depth[0, v[valid], u[valid]]
+            lidar_valid = lidar_d > 0
+            error = torch.zeros(valid.sum(), device="cuda")
+            error[lidar_valid] = torch.abs(lidar_d[lidar_valid] - render_d[lidar_valid])
+            depth_error[valid] = error
+        return depth_error
+# ====== END LIDAR ======
 
 
 def initialize_camera_pose(params, curr_time_idx, forward_prop):
