@@ -1,201 +1,184 @@
-<p align="center">
+# LiDAR-Guided Gaussian Splatting for Active 3D Reconstruction in Sensor-Degraded Environments
 
-  <h2 align="center">ActiveSplat: High-Fidelity Scene Reconstruction<br>through Active Gaussian Splatting</h2>
-  <p align="center">
-    <a href="https://li-yuetao.github.io/"><strong>Yuetao Li</strong></a><sup>1,2*</sup>
-    ·
-    <a href="https://github.com/kzj18"><strong>Zijia Kuang</strong></a><sup>2*</sup>
-    ·
-    <a href="https://laura-ting.github.io/"><strong>Ting Li</strong></a><sup>2</sup>
-    ·
-    <a href=""><strong>Qun Hao</strong></a><sup>1</sup>
-    ·
-    <a href="https://zikeyan.github.io/"><strong>Zike Yan</strong></a><sup>2†</sup>
-    ·
-    <a href="https://air.tsinghua.edu.cn/en/info/1046/1196.htm"><strong>Guyue Zhou</strong></a><sup>2</sup>
-    ·
-    <a href="https://scholar.google.nl/citations?hl=en&user=GDQ23eAAAAAJ&view_op=list_works"><strong>Shaohui Zhang</strong></a><sup>1†</sup>
-  <p align="center">
-        <sup>1</sup>Beijing Institute of Technology, <sup>2</sup>AIR, Tsinghua University
-  </p>
+A LiDAR-enhanced extension to [ActiveSplat](https://github.com/dmar-bonn/ActiveSplat) that improves active 3D reconstruction through place-and-release initialization and visibility-aware planning.
 
-<h3 align="center">
-    <a href="https://ieeexplore.ieee.org/abstract/document/11037548"> <img src="https://img.shields.io/badge/IEEE-RA--L-004c99"> </a>
-    <a href="https://arxiv.org/abs/2410.21955" target="_blank">
-    <img src="https://img.shields.io/badge/arXiv-2410.21955-blue?logo=arxiv&color=%23B31B1B" alt="Paper arXiv"></a>
-    <a href="https://li-yuetao.github.io/ActiveSplat/" target="_blank">
-    <img src="https://img.shields.io/badge/Project-Page-a" alt="Project Page"></a>
-    <a href="https://opensource.org/licenses/MIT" target="_blank">
-    <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-</h3>
-<div align="center"></div>
+## Core Contributions
 
-<div align=center> <img src="media/ui-x5.gif" width="850"/> </div>
+1. **LiDAR-Guided Gaussian Initialization** — A place-and-release strategy that uses simulated LiDAR point clouds to initialize 3D Gaussians in RGB-D blind spots (far-field, reflective, and textureless regions), providing geometric scaffolding without ongoing depth supervision.
 
-<span class="dperact">ActiveSplat</span> enables the agent to explore the environment autonomously to build a 3D map on the fly. The integration of a Gaussian map and a Voronoi graph assures efficient and complete exploration with high-fidelity reconstruction results.
+2. **Visibility-Aware Planning** — An observation indicator (`rgb_observed`) that decouples the planner from the mapper by distinguishing photometrically confirmed Gaussians from LiDAR-only initializations, preventing the planner from falsely treating LiDAR-filled regions as fully reconstructed.
 
-## 💡 News
-* **[16 June 2025]** 🎉 Our paper **ActiveSplat** has been officially published by **IEEE RA-L 2025**!
-* **[27 May 2025]** Our paper **ActiveSplat** has been accepted to **IEEE RA-L 2025**!
-* **[25 Feb 2025]** 🚀 The source code of **ActiveSplat** is now **publicly available**!
+3. **Trajectory-Independent Evaluation Protocol** — A fixed-viewpoint evaluation framework that samples test cameras uniformly from the scene's navigable area, eliminating trajectory bias present in standard keyframe-based evaluation.
 
-## 🛠️ Installation
+4. **Discovery of the Supervision Trap** — Empirical evidence that applying continuous LiDAR depth loss (naive fusion) degrades reconstruction quality compared to initialization-only use, revealing a fundamental tension between geometric supervision and photometric optimization in 3DGS.
 
-Our environment has been tested on Ubuntu 20.04 with CUDA 11.8.
+## Supported Datasets
 
-Clone the repository and create the conda environment:
+| Dataset | Format | Scenes Tested |
+|---------|--------|---------------|
+| Gibson | `.glb` | Skokloster Castle, Van Gogh Room, Apartment 1 |
+| Replica | `.ply` | office_0, room_0, office_1 |
+| Matterport3D | `.glb` | 17DRP5sb8fy |
+
+## Environment
+
+Developed and tested on:
+
+| Component | Version |
+|-----------|---------|
+| OS | Ubuntu 24.04 LTS |
+| GPU | NVIDIA RTX 5070 Ti Laptop (16 GB) |
+| CUDA | 12.8 |
+| Python | 3.11 |
+| PyTorch | 2.11.0+cu128 |
+| ROS | Noetic (via conda) |
+| Conda env | `activesplat-5070ti` |
+
+## Setup
+
+### 1. Create conda environment and install dependencies
 
 ```bash
-mkdir -p ~/Workspace/activesplat_ws/src
-git clone git@github.com:Li-Yuetao/ActiveSplat.git ~/Workspace/activesplat_ws/src/ActiveSplat && cd ~/Workspace/activesplat_ws/src/ActiveSplat
-git submodule update --init --progress
+conda create -n activesplat-5070ti python=3.11
+conda activate activesplat-5070ti
 
-conda env create -f environment.yaml
-conda activate ActiveSplat
-```
+# PyTorch with CUDA 12.8
+pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu128
 
-Install pytorch by following the [instructions](https://pytorch.org/get-started/locally/). For torch 2.0.1 with CUDA version 11.8:
-
-```bash
-pip install torch==2.0.1+cu118 torchvision==0.15.2+cu118 torchaudio==2.0.2+cu118 --extra-index-url https://download.pytorch.org/whl/cu118
-
+# Core dependencies
 pip install -r requirements.txt
+
+# Build submodules
+cd submodules/diff-gaussian-rasterization && pip install -e . && cd ../..
+cd submodules/simple-knn && pip install -e . && cd ../..
 ```
 
-Install diff-gaussian-rasterization (Note: You should be on CUDA version: 11.8)
+### 2. Build the ROS catkin workspace
 
 ```bash
-cd ~/Workspace/activesplat_ws/src/ActiveSplat/submodules/diff-gaussian-rasterization
-python setup.py install
-pip install .
+cd ~/catkin_ws
+catkin_make
+source devel/setup.bash
 ```
 
-## 🖥️ Preparation
+### 3. Download scene data
 
-### Simulated environment
+**Gibson** — Place `.glb` scene files under `data/scene_datasets/gibson/`:
+```
+data/scene_datasets/gibson/skokloster-castle.glb
+data/scene_datasets/gibson/apartment_1.glb
+data/scene_datasets/gibson/van-gogh-room.glb
+```
 
-[Habitat-lab](https://github.com/facebookresearch/habitat-lab) and [habitat-sim](https://github.com/facebookresearch/habitat-sim) need to be installed for simulation. We use v0.2.3 (`git checkout tags/v0.2.3`) for habitat-sim & habitat-lab and install the habitat-sim with the flag `--with-cuda`.
+**Replica** — Download via Habitat:
+```bash
+python -m habitat_sim.utils.datasets_download --uids replica_cad_dataset \
+    --data-path data/replica_v1/
+```
+
+**Matterport3D** — Requires signing the [Terms of Use](https://niessner.github.io/Matterport/). Download individual scenes and place under `data/mp3d/v1/tasks/`.
+
+## Usage
+
+### Running Experiments
 
 ```bash
-cd ~/Workspace/activesplat_ws/src/ActiveSplat/submodules/habitat/habitat-lab && git checkout tags/v0.2.3
-pip install -e habitat-lab
-pip install -e habitat-baselines
-cd ~/Workspace/activesplat_ws/src/ActiveSplat/submodules/habitat/habitat-sim && git checkout tags/v0.2.3
-# if you have bad network, you can use the following command to speed up
-sed -i 's/https:\/\/github.com\//git@github.com:/g' .gitmodules # use `sed -i 's/git@github.com:/https:\/\/github.com\//g' .gitmodules` to restore
-git submodule update --init --progress --recursive
-python setup.py install --with-cuda
+source ~/catkin_ws/devel/setup.bash
+
+# Gibson Baseline (RGB-D only)
+roslaunch activesplat habitat.launch \
+    config:=config/datasets/gibson_baseline_realistic.json \
+    scene_id:=skokloster-castle \
+    step_num:=2000 remark:=castle_baseline
+
+# Gibson Ours (LiDAR-assisted)
+roslaunch activesplat habitat.launch \
+    config:=config/datasets/gibson_lidar_final.json \
+    scene_id:=skokloster-castle \
+    step_num:=2000 remark:=castle_ours
+
+# Replica
+roslaunch activesplat habitat.launch \
+    config:=config/datasets/replica_lidar_final.json \
+    scene_id:=room_0 \
+    step_num:=2000 remark:=replica_room0_ours
+
+# Matterport3D
+roslaunch activesplat habitat.launch \
+    config:=config/datasets/mp3d_lidar_final.json \
+    scene_id:=17DRP5sb8fy \
+    step_num:=2000 remark:=mp3d_ours
 ```
 
-### Build
+Optional flags: `hide_planner_windows:=1 hide_mapper_windows:=1 planner_seed:=42`
+
+### Key Configuration Files
+
+| Config | Description |
+|--------|-------------|
+| `gibson_baseline_realistic.json` | Baseline: RGB-D with realistic sensor degradation |
+| `gibson_lidar_final.json` | Ours: LiDAR init-only (lambda=0), 5000 pts/scan |
+| `replica_baseline_realistic.json` | Baseline on Replica |
+| `replica_lidar_final.json` | Ours on Replica |
+| `mp3d_baseline_realistic.json` | Baseline on MP3D |
+| `mp3d_lidar_final.json` | Ours on MP3D |
+
+### Evaluation
 
 ```bash
-cd ~/Workspace/activesplat_ws/ && catkin_make -DPYTHON_EXECUTABLE=/usr/bin/python3
-echo "source ~/Workspace/activesplat_ws/devel/setup.bash" >> ~/.bashrc
+# 1. Generate trajectory-independent test viewpoints
+python scripts/generate_fixed_testset.py \
+    --scene_id skokloster-castle \
+    --format gibson \
+    --n_points 50 --n_orientations 4 \
+    --output_dir data/fixed_testset/skokloster-castle
+
+# 2. Fixed-viewpoint evaluation (PSNR, SSIM, LPIPS, DL1, Coverage)
+python scripts/eval_fixed_viewpoints.py \
+    --testset_dir data/fixed_testset/skokloster-castle \
+    --results results/<experiment_dir> \
+    --labels "Ours"
+
+# 3. Trajectory-based evaluation (keyframe-based)
+python scripts/eval_comprehensive.py \
+    --results results/<experiment_dir>
+
+# 4. Zone-based evaluation (textured / low-texture / far)
+python scripts/eval_zone.py \
+    --testset_dir data/fixed_testset/skokloster-castle \
+    --results results/<experiment_dir>
 ```
 
-## 🚀 Run
-
-### Config Datasets Path
-Copy the `user_config.json` file from the `config/.templates` folder to the `config` folder, and set the paths for the [Gibson](https://docs.google.com/forms/d/e/1FAIpQLScWlx5Z1DM1M-wTSXaa6zV8lTFkPmTHW1LqMsoCBDWsTDjBkQ/viewform) and [MP3D](https://niessner.github.io/Matterport/#download) datasets in `user_config.json`.
-
-<details>
-  <summary>[Datasets folder structure (click to expand)]</summary>
+## Project Structure
 
 ```
-  datasets_folder
-    ├── gibson_habitat
-    │   ├── gibson
-    │   │   ├── Adrian.glb
-    │   │   └── ...
-    │   └── ...
-    ├── matterport
-    │   ├── v1
-    │   │   ├── scans
-    │   │   └── tasks
-    │   |       ├── 1LXtFkjw3qL
-    │   |       |   ├── 1LXtFkjw3qL.glb
-    │   |       |   └── ...
-    │   |       └── ...
-    │   ├── v2
-    |   └── ...
-    └── ...
-```
-</details>
-
-### Run ActiveSplat
-
-#### Single scene
-```bash
-# If you want to save runtime data, you can add the `save_runtime_data:=1` flag
-# e.g. Gibson-Denmark
-roslaunch activesplat habitat.launch config:=config/datasets/gibson.json scene_id:=Denmark
-# e.g. MP3D-pLe4wQe7qrG
-roslaunch activesplat habitat.launch config:=config/datasets/mp3d.json scene_id:=pLe4wQe7qrG
-```
-<details>
-  <summary>[Result folder structure (click to expand)]</summary>
-
-```bash
-  2025-04-13_22-34-21_gibson_Eudora
-    ├── gaussians_data
-    │   ├── depth
-    │   ├── keyframes
-    │   ├── rgb
-    │   ├── config.py
-    │   ├── params.npz
-    │   └── transforms.json
-    ├── render_rgbd # save_runtime_data:=1
-    ├── runtime_data # save_runtime_data:=1
-    ├── subregion_map # save_runtime_data:=1
-    ├── subregion_map # save_runtime_data:=1
-    ├── topdown_map # save_runtime_data:=1
-    ├── actions.txt
-    ├── config.json
-    ├── gt_mesh.json
-    ├── topdown_free_map.png
-    └── visited_map.png
-```
-</details>
-
-#### Batch scenes
-Here the system will run active mapping on 13 scenes ([gibson_small.txt](./scripts/batch/gibson_small.txt), [gibson_big.txt](./scripts/batch/gibson_big.txt), [mp3d_small.txt](./scripts/batch/mp3d_small.txt), [mp3d_big.txt](./scripts/batch/mp3d_big.txt)) in the Gibson & MP3D datasets. The results will be saved in the `results` folder.
-```bash
-bash scripts/batch/run_batch_scenes.sh
+ActiveSplat/
+├── config/
+│   ├── datasets/               # Experiment JSON configs (all ablations)
+│   └── env/                    # Habitat environment configs
+├── launch/
+│   └── habitat.launch          # ROS launch file
+├── scripts/
+│   ├── nodes/
+│   │   ├── mapper_node.py      # ROS mapper node
+│   │   └── planner_node.py     # ROS planner node (configurable seed)
+│   ├── generate_fixed_testset.py
+│   ├── eval_fixed_viewpoints.py
+│   ├── eval_comprehensive.py
+│   └── eval_zone.py
+├── src/
+│   ├── dataloader/             # Habitat-sim loader (Gibson/Replica/MP3D)
+│   ├── mapper/splatam/         # SplaTAM with LiDAR depth loss & naive fusion
+│   ├── planner/                # Planner with rgb_observed visibility filter
+│   ├── visualizer/             # Top-down map, free_map, height clipping
+│   └── lidar_simulator.py      # 6-face LiDAR depth rendering
+└── requirements.txt
 ```
 
-### Eval Results
-Evaluate actions, this will read the actions from the `actions.txt` file in the result folder and evaluate them to generate the `actions_error.txt` file.
-#### Single scene
-```bash
-result_name="2025-02-25_11-43-48_gibson_Denmark"
-python scripts/judges/eval_actions.py --save_path results/$result_name/actions_error.txt --config results/$result_name/config.json --user_config config/user_config.json --actions results/$result_name/actions.txt --gpu_id 0
-```
+## Acknowledgement
 
-#### Batch scenes
-```bash
-# If you want to force re-evaluation, you can add the `--force` flag
-python scripts/batch/eval_results_actions.py --results_dir ./results --gpu_id 0
-```
+Built upon [ActiveSplat](https://github.com/dmar-bonn/ActiveSplat) (Zhong et al.) and [ActiveGS](https://github.com/dmar-bonn/active-gs) (Jin et al., IEEE RA-L 2025). Additional components from [SplaTAM](https://github.com/spla-tam/SplaTAM), [MonoGS](https://github.com/muskie82/MonoGS), and [GaussianSurfels](https://github.com/turandai/gaussian_surfels).
 
-## ✏️ Acknowledgments
+## License
 
-Our implementation is built upon <a href="https://github.com/kzj18/activeINR-S">ANM-S</a>. We would also like to thank the authors of the following open-source repositories:
-
-- <a href="https://github.com/spla-tam/SplaTAM">SplaTAM</a> for the mapper implementation.
-- <a href="https://github.com/muskie82/MonoGS">MonoGS</a> for the online gaussian map visualization.
-
-If you find these works helpful, please consider citing them as well.
-
-## 🎓 Citation
-
-If you find our code/work useful in your research, please consider citing the following:
-```bibtex
-@article{li2025activesplat,
-    title={Activesplat: High-fidelity scene reconstruction through active gaussian splatting},
-    author={Li, Yuetao and Kuang, Zijia and Li, Ting and Hao, Qun and Yan, Zike and Zhou, Guyue and Zhang, Shaohui},
-    journal={IEEE Robotics and Automation Letters},
-    year={2025},
-    publisher={IEEE}
-}
-```
+See [LICENSE](LICENSE).
