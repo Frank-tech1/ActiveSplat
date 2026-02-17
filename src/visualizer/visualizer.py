@@ -141,6 +141,10 @@ class Visualizer:
             self.scene_id = self.__local_dataset.get_scene_id()
             
         self.__bbox_padding = config['mapper']['bbox_padding_ratio']
+        # ====== planner_visibility_filter: filter visible_map by rgb_observed ======
+        lidar_cfg = config.get('lidar', {})
+        self.__planner_visibility_filter = lidar_cfg.get('planner_visibility_filter', False)
+        # ====== END ======
         self.__depth_limit = [config['dataset']['near'], config['dataset']['far']]
         self.__frame_update_translation_threshold = config['mapper']['pose']['update_threshold']['translation']
         self.__frame_update_rotation_threshold = config['mapper']['pose']['update_threshold']['rotation']
@@ -182,14 +186,19 @@ class Visualizer:
             raise ValueError(f'Invalid height direction: {self.__height_direction}')
         
         if config['mapper']['single_floor']['enable']:
+            # Use CPU device for this one-time init to avoid Open3D CUDA memory
+            # cacher leak that triggers SIGABRT on exit (MemoryManagerCached.cpp:371).
+            _cpu_dev = o3d.core.Device('CPU:0')
+            _cpu_intrinsics = o3d.core.Tensor(
+                self.__o3d_const_camera_intrinsics.intrinsic_matrix, device=_cpu_dev)
             current_pcd:o3d.geometry.PointCloud = rgbd_to_pointcloud(
                 frame_first['rgb'].detach().cpu().numpy(),
                 np.ones_like(frame_first['depth'].detach().cpu().numpy(), dtype=np.float32) * self.__rgbd_sensor.depth_max,
                 c2w,
-                self.__o3d_const_camera_intrinsics_o3c,
+                _cpu_intrinsics,
                 1000,
                 self.__rgbd_sensor.depth_max * 2,
-                self.__device_o3c).to_legacy()
+                _cpu_dev).to_legacy()
             current_pcd_bbox:o3d.geometry.AxisAlignedBoundingBox = current_pcd.get_axis_aligned_bounding_box()
             if self.__height_direction[0] in [1, 2]:
                 single_floor_height_start = agent_height_start - config['mapper']['single_floor']['expansion']['head']
@@ -199,15 +208,39 @@ class Visualizer:
                 single_floor_height_end = agent_height_end + config['mapper']['single_floor']['expansion']['head']
             else:
                 raise ValueError(f'Invalid height direction: {self.__height_direction}')
-            bbox[self.__height_direction[0]][0] = max(
-                single_floor_height_start,
-                bbox[self.__height_direction[0]][0],
-                current_pcd_bbox.get_min_bound()[self.__height_direction[0]])
-            bbox[self.__height_direction[0]][1] = min(
-                single_floor_height_end,
-                bbox[self.__height_direction[0]][1],
-                current_pcd_bbox.get_max_bound()[self.__height_direction[0]])
-            assert bbox[self.__height_direction[0]][0] < bbox[self.__height_direction[0]][1], 'Invalid height dimension'
+            _h = self.__height_direction[0]
+            _bbox_h_min = bbox[_h][0]
+            _bbox_h_max = bbox[_h][1]
+            # If bbox values are NaN (null config → auto-detect), skip them
+            # in the intersection so only valid sources contribute.
+            _candidates_lo = [single_floor_height_start,
+                              current_pcd_bbox.get_min_bound()[_h]]
+            _candidates_hi = [single_floor_height_end,
+                              current_pcd_bbox.get_max_bound()[_h]]
+            if not np.isnan(_bbox_h_min):
+                _candidates_lo.append(_bbox_h_min)
+            if not np.isnan(_bbox_h_max):
+                _candidates_hi.append(_bbox_h_max)
+            bbox[_h][0] = max(_candidates_lo)
+            bbox[_h][1] = min(_candidates_hi)
+            # Fallback: if the intersection is still invalid (min >= max),
+            # use the scene mesh / point-cloud AABB directly, or a safe default.
+            if not (bbox[_h][0] < bbox[_h][1]):
+                pcd_lo = current_pcd_bbox.get_min_bound()[_h]
+                pcd_hi = current_pcd_bbox.get_max_bound()[_h]
+                if pcd_lo < pcd_hi:
+                    rospy.logwarn(f'[Visualizer] Height bbox intersection invalid '
+                                 f'({bbox[_h][0]:.3f} >= {bbox[_h][1]:.3f}), '
+                                 f'falling back to point-cloud AABB [{pcd_lo:.3f}, {pcd_hi:.3f}]')
+                    bbox[_h][0] = pcd_lo
+                    bbox[_h][1] = pcd_hi
+                else:
+                    # Last resort: use agent height with generous margin
+                    rospy.logwarn(f'[Visualizer] Height bbox intersection invalid '
+                                 f'and point-cloud AABB degenerate, '
+                                 f'falling back to default [-0.5, 3.0]')
+                    bbox[_h][0] = -0.5
+                    bbox[_h][1] = 3.0
         if self.__frames_cache.empty(): self.__frames_cache.put(frame_first)
         
         bbox:np.ndarray = bbox + self.__bbox_padding *\
@@ -312,6 +345,13 @@ class Visualizer:
     def __init_dataset(self) -> o3d.geometry.TriangleMesh:
         self.__frames_cache:Queue[Dict[str, Union[int, torch.Tensor]]] = Queue(maxsize=1)
         self.__frame_c2w_last = None
+        self.__latest_lidar_points_world:Union[np.ndarray, None] = None
+        # ====== LiDAR topdown obstacle map (Modification 2) ======
+        # Cumulative maps: free-space rays and obstacle hit points projected
+        # from LiDAR 360° point cloud onto the topdown grid.
+        self.__lidar_topdown_free:Union[np.ndarray, None] = None     # uint8, 1 = ray traversed
+        self.__lidar_topdown_occupied:Union[np.ndarray, None] = None # uint8, 1 = LiDAR hit
+        # ====== END LiDAR topdown ======
         
         self.__get_topdown_flag = self.QueryTopdownFlag.NONE
         self.__get_visibility_flag = self.QueryVisibilityFlag.NONE
@@ -378,13 +418,17 @@ class Visualizer:
             self.__local_dataset_condition.notify_all()
             self.__local_dataset_condition.release()
         
+        scene_mesh = None
         if os.path.exists(self.__dataset_config.scene_mesh_url):
             self.__scene_mesh_transform = pose_to_matrix(self.__dataset_config.scene_mesh_transform)
-            scene_mesh, self.__bbox_visualize = load_scene_mesh(
-                self.__dataset_config.scene_mesh_url,
-                self.__scene_mesh_transform)
-        else:
-            scene_mesh = None
+            try:
+                scene_mesh, self.__bbox_visualize = load_scene_mesh(
+                    self.__dataset_config.scene_mesh_url,
+                    self.__scene_mesh_transform)
+            except Exception as e:
+                rospy.logwarn(f'Failed to load scene mesh: {e}. Using config bounds.')
+                scene_mesh = None
+        if scene_mesh is None:
             self.__bbox_visualize = np.array([
                 [self.__dataset_config.scene_bound_min.x, self.__dataset_config.scene_bound_max.x],
                 [self.__dataset_config.scene_bound_min.y, self.__dataset_config.scene_bound_max.y],
@@ -475,7 +519,8 @@ class Visualizer:
         
         if self.__hide_windows:
             self.__global_state_callback(self.__global_state.value, None)
-            self.__o3d_meshes['scene_mesh'] = o3d.geometry.TriangleMesh(scene_mesh)
+            if scene_mesh is not None:
+                self.__o3d_meshes['scene_mesh'] = o3d.geometry.TriangleMesh(scene_mesh)
             return
         
         else:
@@ -933,8 +978,27 @@ class Visualizer:
                                                     gaussian_free_map, 
                                                     self.__agent_head, 
                                                     self.__agent_foot - self.__agent_foot_adjust)
-                    self.__render_topdown_free_map = self.__mapper.render_o3d_image(gaussian_free_map, topdown_cam, scale_modifier=0.01, gaussian_color_type=GaussianColorType.Opacity, is_original=True)
-                    self.__render_topdown_visible_map = self.__mapper.render_o3d_image(self.__gaussian_for_render, topdown_cam, scale_modifier=0.01)
+                    # NOTE: scale_modifier=0.01 makes Gaussians invisible from the
+                    # 1000m topdown camera (projected size ~0.015 px), producing a sparse
+                    # opacity map whose contours never enclose the agent in small scenes
+                    # (e.g. apartment_1). scale_modifier=1.0 yields ~1-3 px Gaussians,
+                    # giving connected obstacle contours while still respecting the
+                    # height-cut that already filters to navigable-height Gaussians only.
+                    # free_map: use ALL Gaussians (including LiDAR-only) for obstacles
+                    self.__render_topdown_free_map = self.__mapper.render_o3d_image(gaussian_free_map, topdown_cam, scale_modifier=1.0, gaussian_color_type=GaussianColorType.Opacity, is_original=True)
+                    # visible_map: when planner_visibility_filter is on, only render
+                    # rgb_observed Gaussians so the planner won't treat geometry-only
+                    # (LiDAR-only) areas as "already explored".
+                    gaussian_visible = self.__gaussian_for_render
+                    if self.__planner_visibility_filter and 'rgb_observed' in self.__gaussian_for_render:
+                        rgb_obs = self.__gaussian_for_render['rgb_observed']
+                        obs_mask = (rgb_obs.squeeze() > 0.5)
+                        gaussian_visible = {}
+                        for k, v in self.__gaussian_for_render.items():
+                            if k in ('cam_unnorm_rots', 'cam_trans', 'rgb_observed'):
+                                continue
+                            gaussian_visible[k] = v[obs_mask]
+                    self.__render_topdown_visible_map = self.__mapper.render_o3d_image(gaussian_visible, topdown_cam, scale_modifier=1.0)
                     self.__use_gaussian_condition.release()
                 rerender_topdown_flag = True
             Log(f'Topdown render used {end_timing(*timing_topdown_render):.2f} ms')
@@ -953,6 +1017,14 @@ class Visualizer:
                     cv2.COLOR_RGB2GRAY)
                 self.__topdown_info['free_map_binary'] = (self.__render_topdown_free_map <= 0.4).astype(np.uint8)
                 self.__topdown_info['visible_map_binary'] = (topdown_gray_visible_map == 255).astype(np.uint8)
+                
+                # ====== Merge LiDAR topdown data (Modification 2) ======
+                try:
+                    self.__update_lidar_topdown()
+                    self.__merge_lidar_topdown()
+                except Exception as e:
+                    rospy.logwarn(f'[LiDAR Topdown] merge failed: {e}')
+                # ====== END ======
                 
                 self.__topdown_info['free_map_cv2'] = self.__render_topdown_free_map_cv2
                 self.__topdown_info['free_map_binary_cv2'] = cv2.cvtColor(
@@ -1616,6 +1688,122 @@ class Visualizer:
         )
         current_cam.update_RT(T[0:3, 0:3], T[0:3, 3])
         return current_cam
+
+    # ====== LiDAR topdown obstacle map (Modification 2) ======
+    def __update_lidar_topdown(self) -> None:
+        """Project latest LiDAR 360° point cloud onto the topdown grid.
+
+        For each height-filtered LiDAR hit:
+          - Bresenham ray from agent → hit marks *free* space on the ray path.
+          - The hit endpoint itself marks *occupied* (obstacle).
+
+        Both maps are cumulative across frames so that the planner
+        progressively learns about distant obstacles / free corridors
+        that RGB-D (≤3.5 m) can never observe.
+        """
+        if self.__latest_lidar_points_world is None:
+            return
+        if self.__topdown_info.get('grid_map_shape') is None:
+            return
+        if self.__topdown_info.get('translation_pixel') is None:
+            return
+
+        grid_w, grid_h = self.__topdown_info['grid_map_shape']  # (width, height)
+
+        # Lazy-init persistent maps on first call
+        if self.__lidar_topdown_free is None:
+            self.__lidar_topdown_free = np.zeros((grid_h, grid_w), dtype=np.uint8)
+            self.__lidar_topdown_occupied = np.zeros((grid_h, grid_w), dtype=np.uint8)
+
+        points = self.__latest_lidar_points_world  # (N, 3) — same frame as c2w
+        if len(points) == 0:
+            return
+
+        # --- Height filter: keep points at navigable elevation ---------------
+        h_axis = self.__height_direction[0]            # 1 for Y_NEGATIVE
+        # __agent_foot / __agent_head may be negated (Y_NEGATIVE convention).
+        # Recover the original (non-negated) range for filtering.
+        h_lo = min(self.__agent_foot, self.__agent_head)
+        h_hi = max(self.__agent_foot, self.__agent_head)
+        margin = 0.3   # keep obstacles slightly above head level
+        valid_h = (points[:, h_axis] >= h_lo - 0.1) & \
+                  (points[:, h_axis] <= h_hi + margin)
+        pts = points[valid_h]
+        if len(pts) == 0:
+            return
+
+        # --- Convert to topdown pixel coordinates ----------------------------
+        dim0 = self.__topdown_info['world_dim_index'][0]
+        dim1 = self.__topdown_info['world_dim_index'][1]
+        bbox = self.__topdown_info['world_2d_bbox']
+        mpp = self.__topdown_info['meter_per_pixel']
+
+        # Same formula as translations_world_to_topdown (integer variant)
+        px = ((pts[:, dim0] - bbox[0][0]) / mpp).astype(np.int32)
+        py = ((pts[:, dim1] + bbox[1][1]) / mpp).astype(np.int32)
+
+        # Agent position on the topdown grid
+        agent_px = self.__topdown_info['translation_pixel']  # (2,) int32
+        ax, ay = int(agent_px[0]), int(agent_px[1])
+
+        # Safety: agent must be inside the grid for cv2.line to work
+        if not (0 <= ax < grid_w and 0 <= ay < grid_h):
+            return
+
+        # --- Ray-trace and mark obstacles ------------------------------------
+        for i in range(len(px)):
+            ex, ey = int(px[i]), int(py[i])
+
+            # Clip endpoint to map bounds (cv2.line needs valid coordinates)
+            cx = int(np.clip(ex, 0, grid_w - 1))
+            cy = int(np.clip(ey, 0, grid_h - 1))
+
+            # Draw free-space ray (thickness 1 px)
+            cv2.line(self.__lidar_topdown_free, (ax, ay), (cx, cy), 1, 1)
+
+            # Mark endpoint as occupied (only if inside map)
+            if 0 <= ex < grid_w and 0 <= ey < grid_h:
+                self.__lidar_topdown_occupied[ey, ex] = 1
+
+    def __merge_lidar_topdown(self) -> None:
+        """Merge cumulative LiDAR topdown maps into free_map_binary and
+        visible_map_binary so the planner sees the extended coverage.
+
+        NOTE: CV2 visualisation versions are NOT regenerated here — the
+        caller (main loop) creates them from the binary maps immediately
+        after this call.
+        """
+        if self.__lidar_topdown_free is None:
+            return
+
+        free_map = self.__topdown_info.get('free_map_binary')
+        vis_map = self.__topdown_info.get('visible_map_binary')
+        if free_map is None or vis_map is None:
+            return
+
+        # Shape safety: LiDAR maps must match Gaussian topdown maps exactly.
+        # If topdown grid was re-created at a different resolution, skip merge
+        # rather than risk out-of-bounds writes / segfault.
+        if self.__lidar_topdown_free.shape != free_map.shape or \
+           self.__lidar_topdown_occupied.shape != free_map.shape:
+            return
+
+        lidar_coverage = (self.__lidar_topdown_free > 0) | \
+                         (self.__lidar_topdown_occupied > 0)
+        if not np.any(lidar_coverage):
+            return
+
+        # --- Extend observed area (visible_map_binary) -----------------------
+        # visible_map_binary: 1 = background (no data), 0 = has data
+        # Mark LiDAR-covered pixels as "observed" (0) so update_topdown_free_map
+        # includes them in its convex-hull observed area.
+        vis_map[lidar_coverage] = 0
+
+        # --- Mark LiDAR obstacles in free_map_binary -------------------------
+        # free_map_binary: 1 = free (low opacity), 0 = obstacle (high opacity)
+        # LiDAR hit points are physical obstacles → set to 0.
+        free_map[self.__lidar_topdown_occupied > 0] = 0
+    # ====== END LiDAR topdown ======
                 
     def add_camera(self, camera:torch.Tensor, name, color=[0, 1, 0], gt=False, size=0.01):
         pose_data = camera.detach().cpu().numpy()
@@ -1766,6 +1954,13 @@ class Visualizer:
                         'rgb': torch.from_numpy(frame_numpy['rgb']),
                         'depth': torch.from_numpy(frame_numpy['depth']),
                         'c2w': torch.from_numpy(frame_c2w)}
+                    # ====== Pass LiDAR data through to mapper ======
+                    if 'lidar_points_world' in frame_numpy:
+                        frame_torch['lidar_points_world'] = torch.from_numpy(
+                            frame_numpy['lidar_points_world'])
+                        self.__latest_lidar_points_world = frame_numpy[
+                            'lidar_points_world'].copy()
+                    # ====== END ======
                     self.__valid_depth_flag = True
                     self.__update_ui_frame(frame_torch)
                     if self.__frames_cache.empty() and self.__valid_depth_flag:
@@ -2278,11 +2473,11 @@ class Visualizer:
         gauss_condition = torch.logical_or(
             -gaussian_params['means3D'][:,1] < upper_limit,
             -gaussian_params['means3D'][:,1] > lower_limit)
-        gaussian_params['means3D'] = gaussian_params['means3D'][~gauss_condition]
-        gaussian_params['rgb_colors'] = gaussian_params['rgb_colors'][~gauss_condition]
-        gaussian_params['unnorm_rotations'] = gaussian_params['unnorm_rotations'][~gauss_condition]
-        gaussian_params['logit_opacities'] = gaussian_params['logit_opacities'][~gauss_condition]
-        gaussian_params['log_scales'] = gaussian_params['log_scales'][~gauss_condition]
+        keep = ~gauss_condition
+        # Filter all per-Gaussian tensors (skip camera params which are global)
+        for k in list(gaussian_params.keys()):
+            if k not in ('cam_unnorm_rots', 'cam_trans'):
+                gaussian_params[k] = gaussian_params[k][keep]
         return gaussian_params
     
     def __save_current_data_callback(self):

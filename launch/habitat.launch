@@ -13,11 +13,12 @@
     <arg name="step_num" default="-1"/>
     <arg name="remark" default="NONE"/>
     <arg name="save_runtime_data" default="0"/>
+    <arg name="planner_seed" default="-1"/>
 
     <param name="step_num" value="$(arg step_num)"/>
 
     <node pkg="activesplat" name="mapper_node" type="mapper_node.py" output="screen" args="--mapper $(arg mapper) --config $(arg config) --scene_id $(arg scene_id) --user_config $(arg user_config) --gpu_id $(arg gpu_id) --mode $(arg mode) --actions $(arg actions) --parallelized $(arg parallelized) --hide_windows $(arg hide_mapper_windows) --save_runtime_data $(arg save_runtime_data) --debug $(arg debug) --remark $(arg remark)"/>
 
-    <node pkg="activesplat" name="planner_node" type="planner_node.py" output="screen" args="--config $(arg config) --hide_windows $(arg hide_planner_windows) --save_runtime_data $(arg save_runtime_data) --debug $(arg debug)"/>
+    <node pkg="activesplat" name="planner_node" type="planner_node.py" output="screen" args="--config $(arg config) --hide_windows $(arg hide_planner_windows) --save_runtime_data $(arg save_runtime_data) --debug $(arg debug) --planner_seed $(arg planner_seed)"/>
 
 </launch>

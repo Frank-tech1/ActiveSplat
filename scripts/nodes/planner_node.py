@@ -151,6 +151,8 @@ class PlannerNode:
         self.__trigger_update_high_connectivity_nodes_pub = rospy.Publisher('update_high_connectivity_nodes_vis', Bool, queue_size=1)
         self.__trigger_update_global_visibility_map_pub = rospy.Publisher('update_global_visibility_map_vis', Int32, queue_size=1)
         self.__fail_vertices_nodes_index = []
+        self.__consecutive_escape_count = 0     # consecutive escape attempts
+        self.__consecutive_escape_limit = 3     # after N escapes, force blacklist target
         
         while not rospy.is_shutdown() and self.__global_state != GlobalState.QUIT:
             if self.__global_state not in self.__ENABLE_STATES:
@@ -275,7 +277,10 @@ class PlannerNode:
                                     current_subregion_nodes_invisibility_score[current_subregion_nodes_index.tolist().index(node_index)] = 0
                             # max score in current subregion
                             subregion_max_score_threshold = 250
-                            is_max_score_below_threshold = np.nanmax(current_subregion_nodes_invisibility_score) < subregion_max_score_threshold
+                            is_max_score_below_threshold = (
+                                len(current_subregion_nodes_invisibility_score) == 0
+                                or np.nanmax(current_subregion_nodes_invisibility_score) < subregion_max_score_threshold
+                            )
                             all_nodes_are_visited = arrived_nodes_count == len(current_subregion_nodes_index)
                             if not all_nodes_are_visited:
                                 if is_max_score_below_threshold:
@@ -682,6 +687,7 @@ class PlannerNode:
                     pixel_success = self.__pixel_as_arrived
                     
                     if (np.linalg.norm(self.__pose_last['topdown_translation'] - self.__navigation_path[-1]) < pixel_success):
+                        self.__consecutive_escape_count = 0  # Reset: successful arrival
                         if USE_ROTATION_SELECTION:
                             if self.__is_close_to_rotation_observed_region(self.__pose_last['topdown_translation']):
                                 self.__rotation_arrived_flag = True
@@ -805,6 +811,8 @@ class PlannerNode:
                         twist_rotation.angular.z = -rotation_direction
                         twist_translation = Twist()
                         twist_translation.linear.x = SPEED
+                        escape_start_pos = self.__pose_last['topdown_translation'].copy() \
+                            if self.__pose_last['topdown_translation'] is not None else None
                         for translation_success in translation_test_condition:
                             rospy.logwarn('Start escape rotation.')
                             pose_c2w_world = self.__pose_last['c2w_world'].copy()
@@ -835,8 +843,33 @@ class PlannerNode:
                                 if not (self.__global_state in self.__ENABLE_STATES):
                                     break
                                 if self.__escape_flag == self.EscapeFlag.NONE:
-                                    rospy.logwarn('Escape finished.')
-                                    break
+                                    # ====== Fix 1: Minimum escape distance check ======
+                                    # Verify the robot actually moved a meaningful distance.
+                                    # Without this, moving just 1 cm (> update_threshold) is
+                                    # falsely accepted as a successful escape.
+                                    _escape_ok = True
+                                    if escape_start_pos is not None and \
+                                            self.__pose_last['topdown_translation'] is not None:
+                                        _escape_dist = np.linalg.norm(
+                                            self.__pose_last['topdown_translation'] - escape_start_pos)
+                                        if _escape_dist < self.__agent_step_size_pixel:
+                                            _escape_ok = False
+                                            rospy.logwarn(
+                                                f'Escape distance {_escape_dist:.1f}px < '
+                                                f'step_size {self.__agent_step_size_pixel:.1f}px, '
+                                                f'treating as failed — marking direction inaccessible.')
+                                    if _escape_ok:
+                                        rospy.logwarn('Escape finished.')
+                                        self.__consecutive_escape_count = 0  # Reset: meaningful escape
+                                        break
+                                    else:
+                                        # Treat as failure: mark this direction inaccessible
+                                        # and fall through to try the next rotation.
+                                        self.__escape_flag = self.EscapeFlag.ESCAPE_ROTATION
+                                        self.__inaccessible_database[topdown_translation] = np.vstack([
+                                            self.__inaccessible_database[topdown_translation],
+                                            self.__pose_last['topdown_rotation_vector']])
+                                    # ====== END Fix 1 ======
                                 elif self.__escape_flag == self.EscapeFlag.ESCAPE_ROTATION:
                                     rospy.logwarn('Cancel the escape translation plan.')
                                     if len(self.__inaccessible_database[topdown_translation]) > 0:
@@ -1118,6 +1151,9 @@ class PlannerNode:
                     return
                 
                 self.__global_invisibility_info = dict()
+                if len(get_opacity_response.targets_frustums_invisibility) == 0:
+                    rospy.logwarn('No targets for global invisibility — skipping node scoring.')
+                    return
                 cur_max_invisibility = np.nanmax(get_opacity_response.targets_frustums_invisibility)
                 cur_max_volume = np.nanmax(get_opacity_response.targets_frustums_volume)
                 for idx, target_frustum_invisibility in enumerate(get_opacity_response.targets_frustums_invisibility):
@@ -1145,7 +1181,11 @@ class PlannerNode:
                     nodes_to_fail_vertices = np.min(nodes_to_fail_vertices, axis=1)
                 else:
                     nodes_to_fail_vertices = np.ones_like(self.__voronoi_graph['nodes_index']) * np.inf
-                nodes_flags[NodesFlagsType.FAIL] = np.int32(nodes_to_fail_vertices <= self.__agent_radius_pixel)
+                # ====== Fix 3: Use pixel_as_arrived (≈ 1.5 step sizes) instead
+                # of the tiny agent_radius_pixel (≈ 3 px) for fail-vertex
+                # matching.  The old radius was so small that the same node
+                # could escape the blacklist after a micro-move escape.
+                nodes_flags[NodesFlagsType.FAIL] = np.int32(nodes_to_fail_vertices <= self.__pixel_as_arrived)
                 
                 if self.__NODES_FLAGS_WEIGHT is not None and np.all(np.logical_or(
                     np.logical_not(nodes_flags[NodesFlagsType.UNARRIVED]),
@@ -1629,10 +1669,23 @@ class PlannerNode:
             self.__movement_fail_times = movement_fail_times.data
             if self.__escape_flag == self.EscapeFlag.NONE:
                 self.__escape_flag = self.EscapeFlag.ESCAPE_ROTATION
-                rospy.logwarn('Start escaping.')
-                if self.__navigation_path is not None:
-                    if len(self.__navigation_path) > 0 and len(self.__navigation_path) < 100:
-                        self.__fail_vertices_nodes = np.vstack([self.__fail_vertices_nodes, self.__navigation_path[-1]])
+                # ====== Fix 2: Execution-failure blacklist ======
+                # Increment consecutive escape counter; always blacklist the
+                # navigation target (removed the old len<100 guard that let
+                # long-path targets escape the blacklist).
+                self.__consecutive_escape_count += 1
+                rospy.logwarn(f'Start escaping. (consecutive #{self.__consecutive_escape_count})')
+                if self.__navigation_path is not None and len(self.__navigation_path) > 0:
+                    self.__fail_vertices_nodes = np.vstack(
+                        [self.__fail_vertices_nodes, self.__navigation_path[-1]])
+                # If we have escaped N+ times in a row to the same general
+                # area, force a global replan to break the loop.
+                if self.__consecutive_escape_count >= self.__consecutive_escape_limit:
+                    rospy.logwarn(
+                        f'Consecutive escape limit ({self.__consecutive_escape_limit}) '
+                        f'reached — forcing global replan.')
+                    self.use_global_plan_flag = True
+                # ====== END Fix 2 ======
             elif self.__escape_flag == self.EscapeFlag.ESCAPE_TRANSLATION:
                 self.__escape_flag = self.EscapeFlag.ESCAPE_ROTATION
                 rospy.logwarn('Escape failed.')
@@ -1683,8 +1736,19 @@ if __name__ == '__main__':
                         type=int,
                         required=False,
                         help='Debug mode, output more logs.')
+    parser.add_argument('--planner_seed',
+                        type=int,
+                        required=False,
+                        default=None,
+                        help='Override planner random seed.')
     
     args, ros_args = parser.parse_known_args()
+    
+    # Override seed if provided via command line (default -1 = use hardcoded seed=1)
+    if args.planner_seed is not None and args.planner_seed >= 0:
+        seed = args.planner_seed
+        np.random.seed(seed)
+        torch.manual_seed(seed)
     
     ros_args = dict([arg.split(':=') for arg in ros_args])
     

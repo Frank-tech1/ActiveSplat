@@ -109,27 +109,46 @@ def splat_inaccessible_database(
     return global_obstacle_map_
 
 def update_topdown_free_map(global_obstacle_map:np.ndarray, topdown_visible_map, kernel) -> None:
-    origin_topdown_visible_map = topdown_visible_map.copy()
-    topdown_visible_map = cv2.bitwise_not(topdown_visible_map)
-    topdown_visible_map_contours, _ = cv2.findContours(topdown_visible_map, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # ---- Step 1: find the "observed area" from the visible map ----
+    # visible_map: 255 = background (no Gaussians), 0 = has Gaussians
+    topdown_visible_map_inv = cv2.bitwise_not(topdown_visible_map)
+    # Now 255 = has Gaussians, 0 = background
+    topdown_visible_map_contours, _ = cv2.findContours(
+        topdown_visible_map_inv, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if len(topdown_visible_map_contours) == 0:
+        # No Gaussian clusters found at all — return the raw free map so the
+        # agent is not locked out during the very first frames.
+        return global_obstacle_map
     max_contour = max(topdown_visible_map_contours, key=cv2.contourArea)
-    
-    topdown_visible_map = np.zeros_like(topdown_visible_map)
-    # get max_contour's area
-    max_contour_area = cv2.contourArea(max_contour)
-    cv2.drawContours(topdown_visible_map, [max_contour], -1, 255, -1)
-    
-    topdown_tmp = cv2.bitwise_not(global_obstacle_map)
-    topdown_tmp = cv2.bitwise_and(topdown_visible_map, topdown_tmp)
-    topdown_tmp = cv2.bitwise_not(topdown_tmp)
-    missing_visible_map = cv2.bitwise_and(topdown_visible_map, origin_topdown_visible_map)
-    
-    topdown_visible_map[topdown_tmp == 0] = 0
-    topdown_visible_map[missing_visible_map == 255] = 0
-    topdown_tmp = cv2.morphologyEx(topdown_visible_map, cv2.MORPH_OPEN, kernel)
+
+    # ---- Step 2: build observed-area mask via convex hull ----
+    # Morphological closing bridges small gaps between sparse Gaussian dots.
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    contour_mask = np.zeros_like(global_obstacle_map)
+    cv2.drawContours(contour_mask, [max_contour], -1, 255, -1)
+    contour_mask = cv2.morphologyEx(contour_mask, cv2.MORPH_CLOSE, close_kernel)
+    # Convex hull guarantees the agent (centre of the Gaussian ring) is inside.
+    closed_contours, _ = cv2.findContours(
+        contour_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    observed_mask = np.zeros_like(global_obstacle_map)
+    if len(closed_contours) > 0:
+        hull = cv2.convexHull(max(closed_contours, key=cv2.contourArea))
+        cv2.drawContours(observed_mask, [hull], -1, 255, -1)
+    else:
+        cv2.drawContours(observed_mask, [max_contour], -1, 255, -1)
+
+    # ---- Step 3: free space = inside observed area AND not obstacle ----
+    # global_obstacle_map: 255 = free, 0 = obstacle
+    # Result: 255 where (inside observed area AND free), 0 elsewhere.
+    # NOTE: The previous algorithm also required pixels to have Gaussians
+    # (non-background), which wrongly excluded all open free space where the
+    # agent walks (zero opacity → "free" but also "background" → removed).
+    # Removing that constraint lets the planner see the actual navigable space.
+    free_in_observed = cv2.bitwise_and(observed_mask, global_obstacle_map)
+    free_in_observed = cv2.morphologyEx(free_in_observed, cv2.MORPH_OPEN, kernel)
     dilate_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    topdown_tmp = cv2.dilate(topdown_tmp, dilate_kernel)
-    return topdown_tmp
+    free_in_observed = cv2.dilate(free_in_observed, dilate_kernel)
+    return free_in_observed
 
 def get_obstacle_map(
     global_obstacle_map:np.ndarray,
@@ -152,16 +171,38 @@ def get_obstacle_map(
         local_obstacle_map_contour = global_obstacle_map_contours[contour_index_selected]
     else:
         rospy.logwarn('Robot position is not in the obstacle map.')
+        # Fallback 1: try the raw free map (without visible-map clipping).
         global_obstacle_map_contours, _ = cv2.findContours(
             global_obstacle_map,
             cv2.RETR_EXTERNAL,
             cv2.CHAIN_APPROX_SIMPLE)
-        agent_to_contours = np.array([cv2.pointPolygonTest(contour, agent_position, False) for contour in global_obstacle_map_contours])
+        agent_to_contours = np.array([cv2.pointPolygonTest(contour, agent_position, False) for contour in global_obstacle_map_contours]) if len(global_obstacle_map_contours) > 0 else np.array([])
         agent_to_contours_condition = agent_to_contours >= 0
-        contours_index_selected = np.where(agent_to_contours_condition)[0]
-        agent_to_contours_selected = agent_to_contours[contours_index_selected]
-        contour_index_selected = contours_index_selected[np.argmin(agent_to_contours_selected)]
-        local_obstacle_map_contour = global_obstacle_map_contours[contour_index_selected]
+        if np.any(agent_to_contours_condition):
+            contours_index_selected = np.where(agent_to_contours_condition)[0]
+            agent_to_contours_selected = agent_to_contours[contours_index_selected]
+            contour_index_selected = contours_index_selected[np.argmin(agent_to_contours_selected)]
+            local_obstacle_map_contour = global_obstacle_map_contours[contour_index_selected]
+        else:
+            # Fallback 2: agent is not inside any contour at all — synthesise a
+            # local free-space circle centred on the agent so the planner can
+            # still produce forward movement instead of only rotating.
+            rospy.logwarn('Robot position not in any contour. Using synthetic local free space.')
+            radius = max(20, min(global_obstacle_map.shape) // 6)
+            synth = np.zeros_like(global_obstacle_map)
+            cv2.circle(synth, np.int32(agent_position), radius, 255, -1)
+            # Intersect with actual free space so we don't ignore real obstacles.
+            synth = cv2.bitwise_and(synth, global_obstacle_map)
+            synth_contours, _ = cv2.findContours(synth, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if len(synth_contours) > 0:
+                local_obstacle_map_contour = max(synth_contours, key=cv2.contourArea)
+            else:
+                # Absolute last resort: circle around agent (ignore obstacles).
+                local_obstacle_map_contour = np.array([
+                    [[int(agent_position[0] + radius * np.cos(a)),
+                      int(agent_position[1] + radius * np.sin(a))]]
+                    for a in np.linspace(0, 2 * np.pi, 36, endpoint=False)
+                ], dtype=np.int32)
     if approx_precision is None:
         local_obstacle_map_approx_contour = local_obstacle_map_contour
     else:
@@ -538,6 +579,18 @@ def get_subregions(
     save_runtime_data=False
 ):
     n = len(nodes_index)
+
+    # Guard: clustering requires >= 2 nodes.  If the graph has 0 or 1
+    # unvisited nodes, put all nodes in a single cluster and return early.
+    if n <= 1:
+        voronoi_subregions = {node: 1 for node in nodes_index}
+        clusters_cv2 = None
+        if save_runtime_data:
+            clusters_cv2 = plot_voronoi_subregions(
+                voronoi_graph_vertices, nodes_index,
+                np.ones(n, dtype=int), voronoi_graph, image_shape)
+        return voronoi_subregions, clusters_cv2
+
     path_distance_matrix = np.full((n, n), np.inf)
     lengths = dict(nx.all_pairs_dijkstra_path_length(voronoi_graph))
 

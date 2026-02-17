@@ -23,6 +23,10 @@ import rospy
 from src.dataloader import HABITAT_TRANSFORM_MATRIX,RGBDSensor, DatasetFormats, PoseDataType, HeightDirection, get_scene_mesh_url, compute_intrinsics
 from dataloader.image_transforms import DepthFilter
 
+# ====== LiDAR Enhancement ======
+from lidar_simulator import LiDARSimulator, RGBDDegradationModel
+# ====== END ======
+
 class HabitatDataset(Dataset):
     
     _transform_matrix = HABITAT_TRANSFORM_MATRIX
@@ -80,11 +84,26 @@ class HabitatDataset(Dataset):
             position=np.array(rgb_sensor_position),
             downsample_factor=config['dataset']['downsample'])
         
+        # ====== LiDAR + RGB-D Degradation Config ======
+        self._lidar_config = config.get('lidar', {})
+        self._lidar_enabled = self._lidar_config.get('enable', False)
+        self._rgbd_degrad_config = config.get('rgbd_degradation', {})
+        self._rgbd_degrad_enabled = self._rgbd_degrad_config.get('enable', False)
+        self._lidar_sim = None
+        self._rgbd_degradation = None
+        if self._lidar_enabled:
+            rospy.loginfo('[LiDAR] LiDAR enhancement enabled in config')
+        if self._rgbd_degrad_enabled:
+            rospy.loginfo(f'[LiDAR] RGB-D degradation enabled: max_range={self._rgbd_degrad_config.get("max_range", 3.0)}m')
+        # ====== END ======
+        
         # NOTE: Load scene mesh
         config['dataset']['scene_id'] = config['dataset']['scene_id'] if scene_id in ['None', 'Eval'] else scene_id
         self._scene_id = config['dataset']['scene_id']
         dataset_format = DatasetFormats(config['dataset']['format'])
+        self._dataset_format = dataset_format
         dataset_root_url = user_config['datasets'][dataset_format.value]['root']
+        self._dataset_root_url = dataset_root_url
         
         self.__habitat_mesh_url, self._scene_mesh_url = get_scene_mesh_url(
             dataset_format,
@@ -125,6 +144,12 @@ class HabitatDataset(Dataset):
         OmegaConf.set_readonly(config, False)
         config.habitat.simulator.scene = self.__habitat_mesh_url
         config.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor.normalize_depth = False
+        if self._dataset_format == DatasetFormats.REPLICA:
+            sds_cfg = os.path.join(self._dataset_root_url, 'replica.scene_dataset_config.json')
+            config.habitat.simulator.scene_dataset = sds_cfg
+        elif self._dataset_format == DatasetFormats.MP3D:
+            sds_cfg = os.path.join(self._dataset_root_url, 'v1', 'tasks', 'mp3d.scene_dataset_config.json')
+            config.habitat.simulator.scene_dataset = sds_cfg
         OmegaConf.set_readonly(config, True)
         assert config.habitat.simulator.agents.main_agent.sim_sensors.rgb_sensor.position[1] == config.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor.position[1]
 
@@ -135,6 +160,32 @@ class HabitatDataset(Dataset):
         self.reset()
         
         self._get_frame = lambda: self._sim.sensor_suite.get_observations(self._sim.get_sensor_observations())
+        
+        # ====== Initialize LiDAR Simulator + RGB-D Degradation ======
+        if self._lidar_enabled:
+            # Pass actual Habitat sensor parameters so LiDAR simulator uses
+            # correct intrinsics for unprojection (NOT per-view HFOV).
+            # Habitat renders at the ORIGINAL sensor resolution regardless of
+            # RGBDSensor's downsample_factor; recover it via the factor.
+            lidar_cfg = dict(self._lidar_config)  # shallow copy to avoid mutating original
+            dsf = self._rgbd_sensor.downsample_factor
+            orig_w = int(self._rgbd_sensor.width * dsf)
+            orig_h = int(self._rgbd_sensor.height * dsf)
+            sensor_hfov_deg = float(np.rad2deg(self._rgbd_sensor.hfov))  # HFOV is invariant to downsample
+            lidar_cfg.setdefault('sensor_hfov', sensor_hfov_deg)
+            # Use 'habitat_sensor_*' keys to avoid collision with the existing
+            # 'sensor_height' key (which means LiDAR mounting height offset).
+            lidar_cfg['habitat_sensor_width'] = orig_w
+            lidar_cfg['habitat_sensor_height'] = orig_h
+            self._lidar_sim = LiDARSimulator(self._sim, lidar_cfg)
+            rospy.loginfo(f'[LiDAR] Simulator initialized: Livox Mid-360, '
+                          f'max_range={self._lidar_config.get("max_range", 10.0)}m, '
+                          f'points_per_scan={self._lidar_config.get("points_per_scan", 5000)}')
+        if self._rgbd_degrad_enabled:
+            self._rgbd_degradation = RGBDDegradationModel(self._rgbd_degrad_config)
+            rospy.loginfo(f'[LiDAR] RGB-D degradation model initialized: '
+                          f'RealSense D455, max_range={self._rgbd_degrad_config.get("max_range", 3.0)}m')
+        # ====== END ======
         
         dataset_config = {
             'agent_forward_step_size': config.habitat.simulator.forward_step_size,
@@ -199,7 +250,30 @@ class HabitatDataset(Dataset):
         elif image_height / self._rgbd_sensor.height != image_width / self._rgbd_sensor.width:
             raise ValueError(f'Invalid image shape: {depth_data_numpy.shape}, rgbd sensor shape: {self._rgbd_sensor.height}x{self._rgbd_sensor.width}')
         
+        # ====== IMPORTANT: Read agent state BEFORE LiDAR scan ======
+        # LiDAR scan calls sim.set_agent_state() internally to render 360° depth,
+        # which resets sensor orientations (pitch from look_up/look_down).
+        # We must capture the true agent state (including sensor pitch) first.
         agent_data:AgentState = self._sim.get_agent_state()
+        
+        # ====== LiDAR Scan (BEFORE degradation, uses current agent state) ======
+        lidar_scan = None
+        if self._lidar_enabled and self._lidar_sim is not None:
+            # DEBUG: verify sensor state before/after scan
+            pre_sensor = self._sim.get_agent_state().sensor_states['rgb'].rotation
+            lidar_scan = self._lidar_sim.scan()  # 360° scan from current position
+            post_sensor = self._sim.get_agent_state().sensor_states['rgb'].rotation
+            if not quaternion.allclose(pre_sensor, post_sensor, atol=1e-4):
+                rospy.logwarn(f'[LiDAR BUG] Sensor rotation changed! pre={quaternion.as_float_array(pre_sensor)} post={quaternion.as_float_array(post_sensor)}')
+        # ====== END ======
+        
+        # ====== RGB-D Degradation (simulates RealSense D455 physics) ======
+        # depth_data_numpy is GT from Habitat (up to 10m, no noise).
+        # Degrade it to simulate realistic structured-light camera.
+        if self._rgbd_degrad_enabled and self._rgbd_degradation is not None:
+            rgb_for_degrad = (color_data_numpy * 255).astype(np.uint8) if color_data_numpy.max() <= 1.0 else color_data_numpy.astype(np.uint8)
+            depth_data_numpy = self._rgbd_degradation.degrade(depth_data_numpy, rgb_for_degrad)
+        # ====== END ======
         
         agent_position = agent_data.position.copy()
         agent_rotation = agent_data.rotation.copy()
@@ -227,8 +301,14 @@ class HabitatDataset(Dataset):
             'frame_id': self._frame_id,
             'c2w': c2w.astype(np.float32),
             'rgb': color_data_numpy,
-            'depth': depth_data_numpy
+            'depth': depth_data_numpy      # NOW DEGRADED if rgbd_degradation enabled
         }
+        
+        # ====== Add LiDAR data to batch ======
+        if lidar_scan is not None:
+            ret['lidar_points_world'] = lidar_scan['points_world'].astype(np.float32)
+            ret['lidar_n_points'] = lidar_scan['n_points']
+        # ====== END ======
         
         self._frame_id += 1
         

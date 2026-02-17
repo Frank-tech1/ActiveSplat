@@ -60,7 +60,8 @@ def get_scene_mesh_url(dataset_format:DatasetFormats, dataset_root_url:str, scen
     elif dataset_format == DatasetFormats.GIBSON:
         habitat_mesh_url = scene_mesh_url = os.path.join(dataset_root_url, f'{scene_id}.glb')
     elif dataset_format == DatasetFormats.REPLICA:
-        habitat_mesh_url = scene_mesh_url = os.path.join(dataset_root_url, scene_id, 'mesh.ply')
+        habitat_mesh_url = os.path.join(dataset_root_url, scene_id, 'habitat', 'mesh_semantic.ply')
+        scene_mesh_url = os.path.join(dataset_root_url, scene_id, 'mesh.ply')
     else:
         raise NotImplementedError(f"Dataset format: {dataset_format.name} not implemented")
     return habitat_mesh_url, scene_mesh_url
@@ -127,20 +128,65 @@ def readMapFileNode(file_root:cv2.FileNode, deep=False):
     return res
     
 def load_scene_mesh(scene_mesh_url:str, transform_matrix:np.ndarray) -> Tuple[o3d.geometry.TriangleMesh, np.ndarray]:
-    scene_mesh_trimesh = trimesh.load(scene_mesh_url)
+    import logging
+    
+    # Load mesh with process=False to avoid trimesh hanging on PLY triangulation.
+    # Then manually handle triangulation with a face count guard.
+    try:
+        scene_mesh_trimesh = trimesh.load(scene_mesh_url, process=False)
+    except Exception as e:
+        logging.warning(f"Failed to load mesh with process=False: {e}. Retrying with defaults.")
+        scene_mesh_trimesh = trimesh.load(scene_mesh_url)
+    
     if isinstance(scene_mesh_trimesh, trimesh.Scene):
-        scene_mesh_trimesh:trimesh.Trimesh = scene_mesh_trimesh.dump(concatenate=True)
-        
+        # Use to_geometry() (newer API) with dump(concatenate=True) as fallback
+        if hasattr(scene_mesh_trimesh, 'to_geometry'):
+            scene_mesh_trimesh:trimesh.Trimesh = scene_mesh_trimesh.to_geometry()
+        else:
+            scene_mesh_trimesh:trimesh.Trimesh = scene_mesh_trimesh.dump(concatenate=True)
+    
+    # Ensure all faces are triangles (PLY files may have quads)
+    if hasattr(scene_mesh_trimesh, 'faces') and scene_mesh_trimesh.faces is not None:
+        if scene_mesh_trimesh.faces.shape[1] != 3 if len(scene_mesh_trimesh.faces.shape) > 1 else False:
+            logging.warning(f"Mesh has non-triangular faces (shape={scene_mesh_trimesh.faces.shape}). Triangulating.")
+            scene_mesh_trimesh = scene_mesh_trimesh.subdivide_to_size(max_edge=np.inf)
+    
     scene_mesh_trimesh.apply_transform(transform_matrix)
     
     scene_mesh_visual = scene_mesh_trimesh.visual
     if isinstance(scene_mesh_visual, visual.TextureVisuals):
-        scene_mesh_visual = scene_mesh_visual.to_color()
+        try:
+            scene_mesh_visual = scene_mesh_visual.to_color()
+        except (IndexError, Exception) as e:
+            logging.warning(f"Failed to convert texture to vertex colors: {e}. Using default gray.")
+            n_verts = len(scene_mesh_trimesh.vertices)
+            scene_mesh_visual = visual.ColorVisuals(
+                vertex_colors=np.full((n_verts, 4), 180, dtype=np.uint8))
+    
+    # Get vertex colors safely
+    try:
+        vertex_colors = np.asarray(scene_mesh_visual.vertex_colors)
+        if vertex_colors.shape[0] != len(scene_mesh_trimesh.vertices):
+            raise ValueError(f"Vertex color count mismatch: {vertex_colors.shape[0]} vs {len(scene_mesh_trimesh.vertices)} vertices")
+        vertex_colors_rgb = vertex_colors[:, :3].astype(np.float64) / 255.0
+    except Exception as e:
+        logging.warning(f"Failed to extract vertex colors: {e}. Using default gray.")
+        vertex_colors_rgb = np.full((len(scene_mesh_trimesh.vertices), 3), 0.7)
+    
     scene_mesh = o3d.geometry.TriangleMesh(
         o3d.utility.Vector3dVector(scene_mesh_trimesh.vertices),
         o3d.utility.Vector3iVector(scene_mesh_trimesh.faces))
-    scene_mesh.vertex_colors = o3d.utility.Vector3dVector(scene_mesh_visual.vertex_colors[:, :3] / 255.0)
+    scene_mesh.vertex_colors = o3d.utility.Vector3dVector(vertex_colors_rgb)
     scene_mesh.compute_vertex_normals()
+    
+    # Simplify large meshes to avoid Open3D GPU memory issues.
+    # The scene mesh is for visualization only; planner uses topdown maps.
+    MAX_TRIANGLES = 200_000
+    n_tris = len(scene_mesh.triangles)
+    if n_tris > MAX_TRIANGLES:
+        logging.info(f"Simplifying scene mesh: {n_tris} -> {MAX_TRIANGLES} triangles to avoid GPU OOM.")
+        scene_mesh = scene_mesh.simplify_quadric_decimation(target_number_of_triangles=MAX_TRIANGLES)
+        scene_mesh.compute_vertex_normals()
     
     scene_bbox_o3d = scene_mesh.get_axis_aligned_bounding_box()
     scene_bbox = np.array(

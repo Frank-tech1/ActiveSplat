@@ -92,12 +92,26 @@ class SplaTAM:
         self.__mapping_window_size = config['mapper']['mapping_window_size']
         self.__mapping_iters = config['mapper']['mapping_iters']
         self.__cluster_invisibility_threshold = config['mapper']['cluster_invisibility_threshold']
+        # Adaptive refine: trigger when Gaussian growth rate saturates
+        self.__coverage_history = []       # per-frame Gaussian count
+        self.__refine_active = False       # once True, never reverts
+        self.__refine_window = 100         # sliding window (frames)
+        self.__refine_multiplier = config.get('mapper', {}).get('refine_multiplier', 3)
         
         # ====== LIDAR CONFIG ======
         self.__lidar_config = config.get('lidar', {})
         self.__lidar_enabled = self.__lidar_config.get('enable', False)
         self.__lidar_loss_weight = self.__lidar_config.get('loss_weight', 0.5)
+        self.__lidar_naive_fusion = self.__lidar_config.get('naive_fusion', False)
         self.__lidar_depth_error_thresh = self.__lidar_config.get('depth_error_thresh', 0.1)
+        # When True, LiDAR Gaussians are created in add_new_gaussians (with
+        # rgb_observed=False) and the topdown visible_map only considers
+        # rgb_observed Gaussians, so the planner won't be deceived by
+        # geometry-only Gaussians.
+        self.__planner_visibility_filter = self.__lidar_config.get('planner_visibility_filter', False)
+        # RGB-D effective range for rgb_observed upgrade — must match rgbd_degradation.max_range
+        rgbd_deg = config.get('rgbd_degradation', {})
+        self.__rgbd_max_range = rgbd_deg.get('max_range', 3.5)
         self.__noise_config = self.__lidar_config.get('noise_injection', {})
         self.__noise_enabled = self.__noise_config.get('enable', False)
         if self.__lidar_enabled:
@@ -323,29 +337,42 @@ class SplaTAM:
             print("No Depth Image Received. Skipping Frame...")
             return
         
-        # ====== LIDAR: Save clean depth as pseudo-LiDAR, inject noise ======
+        # ====== LIDAR: Project 360 LiDAR points to camera-view depth map ======
+        # RGB-D depth (curr_depth) is ALREADY degraded by dataloader (3.5m cutoff + noise + dropout)
+        # LiDAR provides 360 point cloud from dataloader, project to current camera view
         lidar_depth_np = None
-        texture_weight_np = None
-        if self.__lidar_enabled:
-            lidar_depth_np = curr_depth.copy()
-            if self.__noise_enabled:
-                gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY)
-                grad_x = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
-                grad_y = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
-                texture_mag = np.sqrt(grad_x**2 + grad_y**2).astype(np.float32)
-                texture_mag = texture_mag / (texture_mag.max() + 1e-8)
-                max_std = self.__noise_config.get('max_noise_std', 0.15)
-                min_std = self.__noise_config.get('min_noise_std', 0.005)
-                tex_thresh = self.__noise_config.get('texture_threshold', 0.02)
-                noise_std = max_std * (1.0 - texture_mag) + min_std
-                noise_std[texture_mag > tex_thresh * 10] = min_std
-                noise = np.random.randn(*curr_depth.shape).astype(np.float32) * noise_std
-                curr_depth = curr_depth + noise * curr_depth
-                curr_depth = np.maximum(curr_depth, 0.01)
-                texture_weight_np = 1.0 - texture_mag
-                texture_weight_np[texture_weight_np < 0.5] = 0.0
-                Log(f"Frame {cur_frame_id}: Noise injected", tag='LiDAR')
-        # ====== END LIDAR NOISE ======
+        texture_weight_np = None  # no longer needed, kept for compatibility
+        if self.__lidar_enabled and batch.get('lidar_points_world') is not None:
+            lidar_pts = batch['lidar_points_world']
+            if hasattr(lidar_pts, 'detach'):
+                lidar_pts = lidar_pts.detach().cpu().numpy()
+            elif isinstance(lidar_pts, np.ndarray):
+                pass  # already numpy
+            # Project 360 world points to current camera view
+            intrinsics_np = np.array([
+                [self.__rgbd_sensor.fx, 0, self.__rgbd_sensor.cx],
+                [0, self.__rgbd_sensor.fy, self.__rgbd_sensor.cy],
+                [0, 0, 1]
+            ])
+            from lidar_simulator import LiDARSimulator
+            # c2w here is OpenCV convention (after __get_np_data applies @ OPENCV_TO_OPENGL)
+            # project_to_depth_map_static expects OpenCV c2w - correct as-is
+            lidar_depth_np = LiDARSimulator.project_to_depth_map_static(
+                lidar_pts, c2w, intrinsics_np,
+                int(self.__rgbd_sensor.width), int(self.__rgbd_sensor.height),
+                max_depth=10.0)
+            n_lidar_px = int((lidar_depth_np > 0).sum())
+            Log(f"Frame {cur_frame_id}: LiDAR projected, {n_lidar_px} pixels with depth", tag='LiDAR')
+            # Save diagnostic for first few frames
+            if cur_frame_id < 10:
+                import os as _os
+                diag_dir = '/home/frank/catkin_ws/src/ActiveSplat/debug_output/lidar_diag'
+                _os.makedirs(diag_dir, exist_ok=True)
+                np.save(_os.path.join(diag_dir, f'lidar_depth_{cur_frame_id:04d}.npy'), lidar_depth_np)
+                np.save(_os.path.join(diag_dir, f'rgbd_depth_{cur_frame_id:04d}.npy'), depth_np)
+                np.save(_os.path.join(diag_dir, f'c2w_{cur_frame_id:04d}.npy'), c2w)
+                np.save(_os.path.join(diag_dir, f'rgb_{cur_frame_id:04d}.npy'), rgb_np)
+        # ====== END LIDAR ======
         
         # Poses for saving dataset, as referenced in SplaTAM
         X_WV = np.asarray(w2c,
@@ -442,10 +469,30 @@ class SplaTAM:
                         'intrinsics': self.intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c,
                         'lidar_depth': lidar_depth_tensor, 'texture_weight': texture_weight_tensor}
         
-        # Optimization Iterations
-        iter_per_frame = int(self.__mapping_iters // self.__map_every)
+        # Adaptive refine: monitor Gaussian growth rate, trigger when saturated
+        current_n_gauss = self.params['means3D'].shape[0] if self.params is not None else 0
+        self.__coverage_history.append(current_n_gauss)
+        relative_gain = -1.0  # sentinel for "not enough history"
+        if not self.__refine_active and len(self.__coverage_history) >= self.__refine_window:
+            old_count = self.__coverage_history[-self.__refine_window]
+            relative_gain = (current_n_gauss - old_count) / max(old_count, 1)
+            if relative_gain < 0.05:  # <5% growth over last window → saturated
+                self.__refine_active = True
+                open("/tmp/refine_diag.log", "a").write(
+                    f">>> REFINE TRIGGERED at frame={cur_frame_id} "
+                    f"n_gauss={current_n_gauss} gain={relative_gain:.4f}\n")
+        if cur_frame_id % 50 == 0:
+            open("/tmp/refine_diag.log", "a").write(
+                f"frame={cur_frame_id} refine={self.__refine_active} "
+                f"n_gauss={current_n_gauss} "
+                f"window_gain={relative_gain:.4f}\n")
+        if self.__refine_active:
+            effective_iters = int(self.__mapping_iters * self.__refine_multiplier)
+        else:
+            effective_iters = self.__mapping_iters
+        iter_per_frame = int(effective_iters // self.__map_every)
         if iter_per_frame == 0 and cur_frame_id % self.__map_every == 0:
-            iter_per_frame = self.__mapping_iters
+            iter_per_frame = effective_iters
             
         # NOTE: Tracking Skip
         with torch.no_grad():
@@ -459,23 +506,35 @@ class SplaTAM:
         if cur_frame_id == 0 or (cur_frame_id+1) % self.__map_every == 0:
             # Densification
             if self.config['mapping']['add_new_gaussians'] and cur_frame_id > 0:
-                # ====== LIDAR: Add lidar_depth to densify data ======
-                densify_lidar_depth = None
-                if self.__lidar_enabled and lidar_depth_np is not None:
-                    dl = cv2.resize(lidar_depth_np, dsize=(
-                        self.config['data']['densification_image_width'], self.config['data']['densification_image_height']),
-                        interpolation=cv2.INTER_NEAREST)
-                    dl = np.expand_dims(dl, -1)
-                    densify_lidar_depth = torch.from_numpy(dl).cuda().float().permute(2, 0, 1)
+                # ====== LiDAR Gaussian initialization controlled by planner_visibility_filter ======
                 densify_curr_data = {'cam': self.densify_cam, 'im': densify_color, 'depth': densify_depth, 'id': cur_frame_id, 
-                            'intrinsics': self.densify_intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c,
-                            'lidar_depth': densify_lidar_depth}
+                            'intrinsics': self.densify_intrinsics, 'w2c': self.first_frame_w2c, 'iter_gt_w2c_list': curr_gt_w2c}
+                if self.__planner_visibility_filter and self.__lidar_enabled and lidar_depth_np is not None:
+                    # Pass LiDAR depth at densification resolution so add_new_gaussians
+                    # can create Gaussians in blind spots (tagged rgb_observed=False).
+                    # The planner_visibility_filter ensures visible_map excludes these
+                    # Gaussians, preventing the "geometry-only floods topdown" problem.
+                    densify_lidar = cv2.resize(lidar_depth_np, dsize=(
+                        self.config['data']['densification_image_width'],
+                        self.config['data']['densification_image_height']),
+                        interpolation=cv2.INTER_NEAREST)
+                    densify_lidar = np.expand_dims(densify_lidar, -1)
+                    densify_lidar = torch.from_numpy(densify_lidar).cuda().float().permute(2, 0, 1)
+                    densify_curr_data['lidar_depth'] = densify_lidar
                 # ====== END LIDAR ======
 
                 # Add new Gaussians to the scene based on the Silhouette
                 self.params, self.variables = add_new_gaussians(self.params, self.variables, densify_curr_data, 
                                                     self.config['mapping']['sil_thres'], cur_frame_id,
                                                     self.config['mean_sq_dist_method'], self.config['gaussian_distribution'])
+                # ====== DIAG: rgb_observed ratio right after adding new Gaussians ======
+                if 'rgb_observed' in self.params and cur_frame_id < 30:
+                    _n = self.params['rgb_observed'].shape[0]
+                    _obs = (self.params['rgb_observed'].squeeze() > 0.5).sum().item()
+                    Log(f"[rgb_observed DIAG] post-add frame={cur_frame_id}: "
+                        f"rgb_obs={_obs}/{_n} ({100.0*_obs/max(_n,1):.1f}%), "
+                        f"lidar-only={_n - _obs}",
+                        tag='LiDAR')
             
             with torch.no_grad():
                 # Get the current estimated rotation & translation
@@ -544,7 +603,8 @@ class SplaTAM:
             # Loss for current frame
             loss, self.variables, losses = get_loss(self.params, iter_data, self.variables, iter_time_idx, mapping_loss_weights,
                                                     self.config['mapping']['use_sil_for_loss'], self.config['mapping']['sil_thres'],
-                                                    self.config['mapping']['use_l1'], self.config['mapping']['ignore_outlier_depth_loss'], mapping=True)
+                                                    self.config['mapping']['use_l1'], self.config['mapping']['ignore_outlier_depth_loss'], mapping=True,
+                                                    lidar_naive_fusion=self.__lidar_naive_fusion)
             # Backprop
             loss.backward()
             with torch.no_grad():
@@ -553,26 +613,8 @@ class SplaTAM:
                     self.params, self.variables = prune_gaussians(self.params, self.variables, self.optimizer, iter, self.config['mapping']['pruning_dict'])
                 # Gaussian-Splatting's Gradient-based Densification
                 if self.config['mapping']['use_gaussian_splatting_densification']:
-                    # ====== LIDAR: Compute per-Gaussian depth error ======
-                    lidar_densify_data = None
-                    if self.__lidar_enabled and iter_lidar_depth is not None:
-                        from mapper.splatam.utils.slam_helpers import transform_to_frame as _ttf, transformed_params2depthplussilhouette as _tp2ds
-                        from diff_gaussian_rasterization import GaussianRasterizer as _Rend
-                        with torch.no_grad():
-                            _tg = _ttf(self.params, iter_time_idx, gaussians_grad=False, camera_grad=False)
-                            _dsrv = _tp2ds(self.params, self.first_frame_w2c, _tg)
-                            _ds, _, _, _ = _Rend(raster_settings=self.cam)(**_dsrv)
-                            _rd = _ds[0, :, :].unsqueeze(0)
-                        depth_err = compute_lidar_depth_error_per_gaussian(
-                            self.params, iter_lidar_depth, _rd,
-                            self.first_frame_w2c, self.intrinsics,
-                            iter_lidar_depth.shape[1], iter_lidar_depth.shape[2], iter_time_idx)
-                        lidar_densify_data = {
-                            'depth_error_per_gaussian': depth_err,
-                            'depth_error_thresh': self.__lidar_depth_error_thresh
-                        }
-                    # ====== END LIDAR ======
-                    self.params, self.variables = densify(self.params, self.variables, self.optimizer, iter, self.config['mapping']['densify_dict'], lidar_data=lidar_densify_data)
+                    # (LiDAR densify boost removed - no theoretical basis for gradient coefficients)
+                    self.params, self.variables = densify(self.params, self.variables, self.optimizer, iter, self.config['mapping']['densify_dict'], )
                 # Optimizer Update
                 self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
@@ -607,6 +649,82 @@ class SplaTAM:
                     os.makedirs(ckpt_output_dir, exist_ok=True)
                     save_params_ckpt(self.params, ckpt_output_dir, cur_frame_id)
                     print('Failed to evaluate trajectory.')
+
+        # ====== RGB-observed upgrade: promote LiDAR-only Gaussians that are
+        #        verified to be at surfaces actually visible to the RGB-D sensor.
+        #        A Gaussian is upgraded only when ALL conditions hold:
+        #          1) Projects inside the current image
+        #          2) Projected depth is within RGB-D effective range (0.1 - max_range)
+        #          3) The GT RGB-D depth at that pixel is valid (> 0, not degraded away)
+        #          4) |gaussian_depth - gt_depth| < 0.5m (near the observed surface)
+        # ======
+        if 'rgb_observed' in self.params and self.__planner_visibility_filter:
+            with torch.no_grad():
+                means3D = self.params['means3D'].detach()
+                cam_rot = F.normalize(self.params['cam_unnorm_rots'][..., cur_frame_id].detach())
+                cam_tran = self.params['cam_trans'][..., cur_frame_id].detach()
+                w2c_up = torch.eye(4, device='cuda')
+                w2c_up[:3, :3] = build_rotation(cam_rot)
+                w2c_up[:3, 3] = cam_tran
+                pts_cam = (w2c_up[:3, :3] @ means3D.T + w2c_up[:3, 3:4]).T  # (N, 3)
+                z = pts_cam[:, 2]
+
+                n_total = means3D.shape[0]
+                rgb_obs_before = (self.params['rgb_observed'].squeeze() > 0.5).sum().item()
+
+                # Cond 1+2: in front of camera and within RGB-D effective range
+                in_range = (z > 0.1) & (z < self.__rgbd_max_range)
+
+                # Project to pixel coordinates (mapping-resolution intrinsics)
+                fx_up = self.intrinsics[0, 0]
+                fy_up = self.intrinsics[1, 1]
+                cx_up = self.intrinsics[0, 2]
+                cy_up = self.intrinsics[1, 2]
+                z_safe = z.clamp(min=1e-6)
+                u_up = fx_up * pts_cam[:, 0] / z_safe + cx_up
+                v_up = fy_up * pts_cam[:, 1] / z_safe + cy_up
+
+                # Cond 3: projects inside image bounds
+                img_h_up = depth.shape[1]
+                img_w_up = depth.shape[2]
+                in_bounds = in_range & (u_up >= 0) & (u_up < img_w_up) & (v_up >= 0) & (v_up < img_h_up)
+
+                n_upgraded = 0
+                n_gt_valid = 0
+                n_depth_close = 0
+                if in_bounds.sum() > 0:
+                    u_idx = u_up[in_bounds].long()
+                    v_idx = v_up[in_bounds].long()
+                    z_proj = z[in_bounds]
+                    gt_d = depth[0, v_idx, u_idx]  # GT RGB-D depth at projected pixel
+
+                    # Cond 4: GT depth is valid (not masked by degradation)
+                    gt_has_depth = gt_d > 0
+                    n_gt_valid = gt_has_depth.sum().item()
+
+                    # Cond 5: Gaussian is near the observed surface (< 0.5m)
+                    depth_close = torch.abs(z_proj - gt_d) < 0.5
+                    n_depth_close = (gt_has_depth & depth_close).sum().item()
+
+                    eligible = gt_has_depth & depth_close
+                    full_indices = torch.where(in_bounds)[0]
+                    n_upgraded = eligible.sum().item()
+                    self.params['rgb_observed'][full_indices[eligible]] = 1.0
+
+                rgb_obs_after = (self.params['rgb_observed'].squeeze() > 0.5).sum().item()
+
+                if cur_frame_id < 15 or cur_frame_id % 50 == 0:
+                    open("/tmp/rgb_obs_diag.log","a").write(f"[UPG] frame={cur_frame_id}: total={n_total} in_range={in_range.sum().item()} in_bounds={in_bounds.sum().item()} gt_valid={n_gt_valid} depth_close={n_depth_close} upgraded={n_upgraded} rgb_obs={rgb_obs_before}->{rgb_obs_after}\n"); Log(f"[rgb_observed DIAG] frame={cur_frame_id}: "
+                        f"total={n_total}, "
+                        f"in_range={in_range.sum().item()}, "
+                        f"in_bounds={in_bounds.sum().item()}, "
+                        f"gt_valid={n_gt_valid}, "
+                        f"depth_close={n_depth_close}, "
+                        f"upgraded={n_upgraded}, "
+                        f"rgb_obs: {rgb_obs_before}/{n_total} -> {rgb_obs_after}/{n_total} "
+                        f"({100.0*rgb_obs_after/max(n_total,1):.1f}%)",
+                        tag='LiDAR')
+        # ====== END rgb_observed upgrade ======
 
         # Add frame to keyframe list
         if ((cur_frame_id == 0) or ((cur_frame_id+1) % self.__kf_every == 0) or \
@@ -812,10 +930,19 @@ class SplaTAM:
         look_around_cfg = copy.deepcopy(self.config['viz'])
         look_around_cfg['viz_w'] = width
         look_around_cfg['viz_h'] = height
+        # Filter out LiDAR-only Gaussians for invisibility rendering so the
+        # planner is not deceived by geometry-only splats with wrong colour.
+        render_params = self.params
+        if self.__planner_visibility_filter and 'rgb_observed' in self.params:
+            mask = self.params['rgb_observed'].squeeze() > 0.5
+            render_params = {k: v for k, v in self.params.items()}  # shallow copy
+            for k in ['means3D', 'rgb_colors', 'unnorm_rotations',
+                       'logit_opacities', 'log_scales']:
+                render_params[k] = self.params[k][mask]
         for i in range(int(360 / hfov)):
             view_c2w_tmp = rot_axis(view_c2w, 'y', np.deg2rad(hfov*i))
             view_w2c_tmp = np.linalg.inv(view_c2w_tmp)
-            scene_data, scene_depth_data = get_rendervars(self.params, view_w2c_tmp)
+            scene_data, scene_depth_data = get_rendervars(render_params, view_w2c_tmp)
             im, depth, opacity, _, = render(view_w2c_tmp, look_around_k, scene_data, scene_depth_data, look_around_cfg, scale_modifier)
             im_np = (
                 (torch.clamp(im, min=0, max=1.0) * 255)
@@ -834,9 +961,10 @@ class SplaTAM:
                 rgb_np = np.hstack((rgb_np, im_np))
                 depth_np = np.hstack((depth_np, depth.float().detach().permute(1, 2, 0).cpu().numpy()))
 
-        # NOTE: Compute invisibility
+        # Invisibility = 1 - opacity (Layer 1 already filtered out LiDAR-only Gaussians)
         invisibility_np = 1 - opacity_np
-        sum_invisibility,sum_volume = get_convexhull_volume(depth_np, invisibility_np, look_around_k)
+
+        sum_invisibility, sum_volume = get_convexhull_volume(depth_np, invisibility_np, look_around_k)
         
         if show_image:
             max_opacity = np.max(opacity_np)
@@ -849,9 +977,6 @@ class SplaTAM:
         
         rgb_opacity_np = None
         if show_image:
-            # cv2.putText(opacity_np, f"Sum Invisibility: {sum_invisibility:.2f}", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-            # cv2.putText(opacity_np, f"Sum Volume: {sum_volume:.2f}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-            # cv2.putText(opacity_np, f"Node ID: {node_id}", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
             rgb_np = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
             rgb_opacity_np = np.vstack((rgb_np, opacity_np))
         
@@ -870,10 +995,19 @@ class SplaTAM:
         look_around_cfg = copy.deepcopy(self.config['viz'])
         look_around_cfg['viz_w'] = width
         look_around_cfg['viz_h'] = height
+        # Filter out LiDAR-only Gaussians for invisibility rendering so the
+        # planner is not deceived by geometry-only splats with wrong colour.
+        render_params = self.params
+        if self.__planner_visibility_filter and 'rgb_observed' in self.params:
+            mask = self.params['rgb_observed'].squeeze() > 0.5
+            render_params = {k: v for k, v in self.params.items()}  # shallow copy
+            for k in ['means3D', 'rgb_colors', 'unnorm_rotations',
+                       'logit_opacities', 'log_scales']:
+                render_params[k] = self.params[k][mask]
         for i in range(int(360 / hfov)):
             view_c2w_tmp = rot_axis(view_c2w, 'y', np.deg2rad(hfov*i))
             view_w2c_tmp = np.linalg.inv(view_c2w_tmp)
-            scene_data, scene_depth_data = get_rendervars(self.params, view_w2c_tmp)
+            scene_data, scene_depth_data = get_rendervars(render_params, view_w2c_tmp)
             im, depth, opacity, _, = render(view_w2c_tmp, look_around_k, scene_data, scene_depth_data, look_around_cfg, scale_modifier)
             im_np = (
                 (torch.clamp(im, min=0, max=1.0) * 255)
@@ -890,8 +1024,9 @@ class SplaTAM:
                 opacity_np = np.hstack((opacity_np, opacity[0, :, :].detach().cpu().numpy()))
                 rgb_np = np.hstack((rgb_np, im_np))
 
-        # NOTE: Compute invisibility
+        # Invisibility = 1 - opacity (Layer 1 already filtered out LiDAR-only Gaussians)
         invisibility_np = 1 - opacity_np
+
         sum_invisibility = np.sum(invisibility_np)
         
         if show_image:

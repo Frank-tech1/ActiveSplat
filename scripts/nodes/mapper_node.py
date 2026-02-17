@@ -9,14 +9,37 @@ import json
 import argparse
 from typing import Union
 
+import gc
+import atexit
 import faulthandler
 
 import torch
 import numpy as np
+import open3d as o3d
 from open3d.visualization import gui
 from PIL import ImageFile, Image
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = None
+
+# Suppress Open3D CUDA MemoryManagerCached destructor SIGABRT.
+# Open3D's ~Cacher() throws std::runtime_error if CUDA blocks remain,
+# which triggers std::terminate → abort → SIGABRT on process exit.
+# We register cleanup to release Open3D CUDA memory before destructors run.
+_visualizer_ref = None
+
+def _cleanup_o3d_cuda():
+    global _visualizer_ref
+    try:
+        if _visualizer_ref is not None:
+            del _visualizer_ref
+            _visualizer_ref = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+atexit.register(_cleanup_o3d_cuda)
 
 import rospy
 
@@ -129,9 +152,14 @@ if __name__ == '__main__':
         bool(args.parallelized),
         hide_windows,
         bool(args.save_runtime_data))
+    _visualizer_ref = w
     if hide_windows:
         rospy.spin()
     else:
         app.run()
+    
+    # Explicitly release Open3D CUDA resources before exit to avoid
+    # SIGABRT from MemoryManagerCached destructor (leaking memory blocks).
+    _cleanup_o3d_cuda()
     
     rospy.loginfo(f'{PROJECT_NAME} mapper node finished.')

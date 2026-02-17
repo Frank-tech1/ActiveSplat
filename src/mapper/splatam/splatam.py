@@ -107,6 +107,13 @@ def initialize_params(init_pt_cld, num_frames, mean3_sq_dist, gaussian_distribut
         else:
             params[k] = torch.nn.Parameter(v.cuda().float().contiguous().requires_grad_(True))
 
+    # ====== RGB-observed flag (not a Parameter — no gradients needed) ======
+    # 1.0 = observed by RGB camera, 0.0 = LiDAR-only geometry.
+    # Initial frame Gaussians are all RGB-observed.
+    # Shape (N, 1) so it survives the same clone/split/repeat(n,1) ops as other params.
+    params['rgb_observed'] = torch.ones(num_pts, 1, device='cuda')
+    # ====== END ======
+
     variables = {'max_2D_radius': torch.zeros(params['means3D'].shape[0]).cuda().float(),
                  'means2D_gradient_accum': torch.zeros(params['means3D'].shape[0]).cuda().float(),
                  'denom': torch.zeros(params['means3D'].shape[0]).cuda().float(),
@@ -117,7 +124,10 @@ def initialize_params(init_pt_cld, num_frames, mean3_sq_dist, gaussian_distribut
 
 def initialize_optimizer(params, lrs_dict, tracking):
     lrs = lrs_dict
-    param_groups = [{'params': [v], 'name': k, 'lr': lrs[k]} for k, v in params.items()]
+    # Only add learnable Parameters that have a learning rate entry;
+    # non-optimized tensors like rgb_observed are skipped.
+    param_groups = [{'params': [v], 'name': k, 'lr': lrs[k]}
+                    for k, v in params.items() if k in lrs]
     if tracking:
         return torch.optim.Adam(param_groups)
     else:
@@ -171,7 +181,8 @@ def initialize_first_timestep(dataset, num_frames, scene_radius_depth_ratio,
 
 def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_for_loss,
              sil_thres, use_l1,ignore_outlier_depth_loss, tracking=False, 
-             mapping=False, do_ba=False, plot_dir=None, visualize_tracking_loss=False, tracking_iteration=None):
+             mapping=False, do_ba=False, plot_dir=None, visualize_tracking_loss=False, tracking_iteration=None,
+             lidar_naive_fusion=False):
     # Initialize Loss Dictionary
     losses = {}
 
@@ -238,17 +249,19 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
         else:
             losses['depth'] = torch.abs(curr_data['depth'] - depth)[mask].mean()
     
-    # ====== LIDAR: LiDAR Geometric Constraint Loss ======
+    # ====== LIDAR: Geometric Constraint Loss ======
     if 'lidar_depth' in curr_data and curr_data['lidar_depth'] is not None and mapping:
         lidar_depth_gt = curr_data['lidar_depth']
-        lidar_valid_mask = (lidar_depth_gt > 0) & nan_mask
-        if lidar_valid_mask.sum() > 100:
-            lidar_loss = torch.abs(lidar_depth_gt - depth)[lidar_valid_mask].mean()
-            if 'texture_weight' in curr_data and curr_data['texture_weight'] is not None:
-                tw = curr_data['texture_weight']
-                weighted_lidar_loss = (torch.abs(lidar_depth_gt - depth) * tw)[lidar_valid_mask]
-                if weighted_lidar_loss.numel() > 0:
-                    lidar_loss = weighted_lidar_loss.mean()
+        rgbd_depth_gt = curr_data['depth']
+        if lidar_naive_fusion:
+            # Naïve fusion: supervise ALL pixels where LiDAR has depth
+            lidar_valid_mask = (lidar_depth_gt.squeeze() > 0) & nan_mask.squeeze()
+        else:
+            # Default: only supervise where RGB-D has NO depth (blind spots)
+            rgbd_blind = (rgbd_depth_gt.squeeze() <= 0)
+            lidar_valid_mask = (lidar_depth_gt.squeeze() > 0) & nan_mask.squeeze() & rgbd_blind
+        if lidar_valid_mask.sum() > 50:
+            lidar_loss = torch.abs(lidar_depth_gt.squeeze() - depth.squeeze())[lidar_valid_mask].mean()
             losses['lidar_depth'] = lidar_loss
     # ====== END LIDAR ======
     
@@ -375,13 +388,22 @@ def add_new_gaussians(params, variables, curr_data, sil_thres,
         curr_w2c = torch.eye(4).cuda().float()
         curr_w2c[:3, :3] = build_rotation(curr_cam_rot)
         curr_w2c[:3, 3] = curr_cam_tran
-        valid_depth_mask = (curr_data['depth'][0, :, :] > 0)
-        non_presence_mask = non_presence_mask & valid_depth_mask.reshape(-1)
-        # ====== LIDAR: Use clean LiDAR depth for Gaussian initialization ======
+        # ====== LIDAR: Hybrid init - RGB-D first, LiDAR fills blind spots ======
+        init_depth = curr_data['depth'].clone()
+        lidar_fill_mask_flat = None  # tracks which pixels got LiDAR-only depth
         if 'lidar_depth' in curr_data and curr_data['lidar_depth'] is not None:
-            init_depth = curr_data['lidar_depth']
-        else:
-            init_depth = curr_data['depth']
+            lidar_d = curr_data['lidar_depth']
+            # Only fill where RGB-D has no depth (blind spots: white walls, glass, beyond range)
+            rgbd_blind = (init_depth[0] <= 0)  # (H, W) mask
+            lidar_valid = (lidar_d[0] > 0)     # (H, W) mask
+            fill_mask = rgbd_blind & lidar_valid
+            if fill_mask.sum() > 0:
+                init_depth[0][fill_mask] = lidar_d[0][fill_mask]
+                lidar_fill_mask_flat = fill_mask.reshape(-1)  # (H*W,)
+        # valid_depth_mask uses init_depth (AFTER LiDAR fill) so that
+        # LiDAR-filled blind-spot pixels can also create new Gaussians.
+        valid_depth_mask = (init_depth[0, :, :] > 0)
+        non_presence_mask = non_presence_mask & valid_depth_mask.reshape(-1)
         # ====== END LIDAR ======
         new_pt_cld, mean3_sq_dist = get_pointcloud(curr_data['im'], init_depth, curr_data['intrinsics'], 
                                     curr_w2c, mask=non_presence_mask, compute_mean_sq_dist=True,
@@ -389,6 +411,29 @@ def add_new_gaussians(params, variables, curr_data, sil_thres,
         new_params = initialize_new_params(new_pt_cld, mean3_sq_dist, gaussian_distribution)
         for k, v in new_params.items():
             params[k] = torch.nn.Parameter(torch.cat((params[k], v), dim=0).requires_grad_(True))
+        # ====== rgb_observed tagging for new Gaussians ======
+        n_new = new_pt_cld.shape[0]
+        if 'rgb_observed' in params:
+            if lidar_fill_mask_flat is not None:
+                # For each new Gaussian, check if it came from a LiDAR-only pixel
+                # non_presence_mask is the final flat mask; lidar_fill_mask_flat
+                # tells which pixels had their depth filled by LiDAR.
+                # Index lidar_fill_mask_flat at the True positions of non_presence_mask.
+                is_lidar_only = lidar_fill_mask_flat[non_presence_mask]  # (n_new,) bool
+                new_rgb_obs = (~is_lidar_only).float().unsqueeze(1)     # (n_new, 1)
+                n_lidar_only = is_lidar_only.sum().item()
+                n_rgbd_new = n_new - n_lidar_only
+                open("/tmp/rgb_obs_diag.log","a").write(f"[ADD] frame={time_idx}: n_new={n_new}\n"); print(f"[rgb_observed DIAG] add_new_gaussians frame={time_idx}: "
+                      f"n_new={n_new}, rgb-d={n_rgbd_new}, lidar-only={n_lidar_only}, "
+                      f"lidar_fill_pixels={lidar_fill_mask_flat.sum().item()}, "
+                      f"non_presence_pixels={non_presence_mask.sum().item()}")
+            else:
+                new_rgb_obs = torch.ones(n_new, 1, device='cuda')
+                open("/tmp/rgb_obs_diag.log","a").write(f"[ADD] frame={time_idx}: n_new={n_new}\n"); print(f"[rgb_observed DIAG] add_new_gaussians frame={time_idx}: "
+                      f"n_new={n_new}, ALL rgb-d (no lidar_fill_mask)")
+            params['rgb_observed'] = torch.cat(
+                [params['rgb_observed'], new_rgb_obs], dim=0)
+        # ====== END rgb_observed ======
         num_pts = params['means3D'].shape[0]
         variables['means2D_gradient_accum'] = torch.zeros(num_pts, device="cuda").float()
         variables['denom'] = torch.zeros(num_pts, device="cuda").float()
